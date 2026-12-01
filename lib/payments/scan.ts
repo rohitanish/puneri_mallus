@@ -86,10 +86,29 @@ export function seatRangeLabel(
     .join(', ');
 }
 
+/**
+ * What the gate says when somebody scans a pass that was upgraded away.
+ *
+ * An upgraded pass is stored as REFUNDED, because that makes every guard which already stops a
+ * voided pass stop this one too, with nothing to change and nothing to miss. But telling the
+ * holder their pass was REFUNDED is both alarming and wrong: nobody gave them money back, they
+ * paid MORE. The scanner needs to know a real buyer is standing in front of them with the
+ * wrong QR open, and which one is the right one.
+ *
+ * Null for an ordinary voided pass, which keeps its existing message.
+ */
+export function upgradedScanMessage(pass: { upgradedTo?: string } | null | undefined): string | null {
+  const to = pass?.upgradedTo;
+  if (!to) return null;
+  return `UPGRADED! This pass was upgraded to ${to} and no longer admits anyone. Scan ${to} instead.`;
+}
+
 export interface ScanTicket {
   categoryName: string;
   ticketNumber: string;
   status: 'ISSUED' | 'CHECKED_IN' | 'REFUNDED';
+  /** Set when this pass was retired by an upgrade: the number that replaced it. */
+  upgradedTo?: string;
   /** People this one pass admits. Absent means one. */
   groupSize?: number;
   /** People who have already gone in. Absent means nobody (or, with CHECKED_IN, everybody). */
@@ -128,7 +147,11 @@ export interface ScanOptions {
 }
 
 export type ScanResult =
-  | { ok: false; code: ScanFailure; message: string; progress?: TicketProgress }
+  // `upgradedTo` rides along on a refusal so the scanner UI can show the new number
+  // prominently. The CODE deliberately stays REFUNDED: it is what the route maps to an HTTP
+  // status and what the gate page branches on, and an upgraded pass is refused for exactly the
+  // same reason a voided one is. Only the wording differs.
+  | { ok: false; code: ScanFailure; message: string; progress?: TicketProgress; upgradedTo?: string }
   | { ok: true; tickets: ScanTicket[]; ticket: ScanTicket; admittedNow: number; progress: TicketProgress };
 
 export interface BulkAdmitResult {
@@ -186,7 +209,16 @@ export function applyScan(
   if (!found) return { ok: false, code: 'NOT_FOUND', message: 'Ticket number does not belong to this booking.' };
   const { ticket, progress } = found;
 
-  if (ticket.status === 'REFUNDED') return { ok: false, code: 'REFUNDED', message: 'REFUNDED! This pass was refunded and is no longer valid.', progress };
+  if (ticket.status === 'REFUNDED') {
+    const upgraded = upgradedScanMessage(ticket);
+    return {
+      ok: false,
+      code: 'REFUNDED',
+      message: upgraded ?? 'REFUNDED! This pass was refunded and is no longer valid.',
+      progress,
+      ...(ticket.upgradedTo ? { upgradedTo: ticket.upgradedTo } : {}),
+    };
+  }
   if (progress.remaining === 0) {
     const msg = progress.groupSize > 1
       ? `ALREADY SCANNED! All ${progress.groupSize} people on this group pass have already entered.`

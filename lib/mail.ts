@@ -620,6 +620,96 @@ export async function sendEventTicketEmail(to: string, bookingId: string, ticket
   if (sendError) throw new Error(`MAIL_TICKET_ERROR: ${sendError.message}`);
 }
 
+/**
+ * "Your ticket has been upgraded."
+ *
+ * Deliberately its own email rather than a second copy of the passes email. The buyer already
+ * has passes; what they need to know is that ONE of them changed, which one it used to be, and
+ * that the old QR is now dead. Sending the ordinary "your passes are ready" email would show
+ * them a new number with no explanation and leave them wondering whether to bring both.
+ *
+ * The attachment is the whole booking re-rendered, so the PDF they keep is always the current
+ * one and the retired pass is simply not in it.
+ */
+export async function sendTicketUpgradeEmail(
+  to: string,
+  bookingId: string,
+  upgrade: { from: string; fromCategory: string; to: string; toCategory: string; amountPaid: number },
+  tickets: EmailedPass[],
+  pdfBase64: string,
+  eventData: { title?: string; location?: string } | null,
+) {
+  const ref = bookingId.split('-')[0].toUpperCase();
+  const profileUrl = siteUrl('/profile#my-tickets');
+  const title = eventData?.title || 'Puneri Mallus';
+
+  const { error: sendError } = await resend.emails.send({
+    from: FROM,
+    to,
+    subject: `Upgraded to ${upgrade.toCategory} — ${title}`,
+    text: `Congratulations! Your ticket has been upgraded. ${upgrade.from} (${upgrade.fromCategory}) is now ${upgrade.to} (${upgrade.toCategory}). `
+      + `IMPORTANT: your old pass ${upgrade.from} no longer works at the gate — please use ${upgrade.to}, in the attached PDF. `
+      + `Paid for the upgrade: ₹${inr(upgrade.amountPaid)}. Booking ID: ${ref}. You can also see your tickets anytime in your profile: ${profileUrl}`,
+    html: `
+        <div style="font-family: 'Segoe UI', Helvetica, Arial, sans-serif; background-color: #f4f5f9; padding: 40px 20px; color: #111827;">
+          <div style="max-width: 600px; margin: 0 auto; background-color: #ffffff; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 16px rgba(0,0,0,0.06);">
+            <div style="text-align: center; padding: 36px 20px 16px;">
+              <h1 style="color: #111827; font-size: 26px; font-weight: 700; margin: 0;">Puneri Mallus</h1>
+              <h2 style="color: #15803d; font-size: 19px; font-weight: 700; margin: 14px 0 5px;">Congratulations — your ticket has been upgraded!</h2>
+              <p style="color: #6b7280; font-size: 13px; margin: 0;">Booking ID: <strong style="color: #111827;">${ref}</strong></p>
+            </div>
+
+            <div style="margin: 20px; background-color: #f0fdf4; border-radius: 14px; padding: 22px; border: 1px solid #bbf7d0;">
+              <table width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td align="center" style="padding-bottom: 6px;">
+                    <p style="margin: 0; color: #6b7280; font-size: 11px; letter-spacing: 0.5px;">PREVIOUS</p>
+                    <p style="margin: 3px 0 0; color: #9ca3af; font-size: 15px; font-weight: 600; text-decoration: line-through;">${esc(upgrade.from)}</p>
+                    <p style="margin: 1px 0 0; color: #9ca3af; font-size: 12px;">${esc(upgrade.fromCategory)}</p>
+                  </td>
+                  <td align="center" width="50" style="color: #15803d; font-size: 22px; font-weight: 700;">&rarr;</td>
+                  <td align="center" style="padding-bottom: 6px;">
+                    <p style="margin: 0; color: #15803d; font-size: 11px; letter-spacing: 0.5px;">NEW PASS</p>
+                    <p style="margin: 3px 0 0; color: #111827; font-size: 18px; font-weight: 700;">${esc(upgrade.to)}</p>
+                    <p style="margin: 1px 0 0; color: #dc2626; font-size: 12px; font-weight: 600;">${esc(upgrade.toCategory)}</p>
+                  </td>
+                </tr>
+              </table>
+            </div>
+
+            <div style="margin: 20px; background-color: #fef2f2; border-radius: 12px; padding: 16px; border: 1px solid #fecaca;">
+              <p style="margin: 0; color: #991b1b; font-size: 13px; font-weight: 600;">Please use your new pass at the gate</p>
+              <p style="margin: 6px 0 0; color: #7f1d1d; font-size: 12px;">${esc(upgrade.from)} will no longer scan. Bring ${esc(upgrade.to)} from the attached PDF.</p>
+            </div>
+
+            <div style="margin: 20px; background-color: #f9fafb; border-radius: 14px; padding: 22px; border: 1px solid #e5e7eb;">
+              <h3 style="margin: 0 0 14px; font-size: 15px; color: #111827; font-weight: 600;">Everything you now hold</h3>
+              ${passLinesHtml(tickets)}
+              <div style="margin-top: 20px; padding-top: 16px; border-top: 1px dashed #e5e7eb;">
+                <p style="margin: 0; color: #6b7280; font-size: 11px; letter-spacing: 0.5px;">Pass identifiers</p>
+                <p style="margin: 5px 0 0; color: #111827; font-size: 16px; font-weight: 600;">${passSummaryLine(tickets)}</p>
+              </div>
+            </div>
+
+            <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top: 16px; border-top: 1px solid #f0f0f0; padding-top: 16px;">
+              <tr>
+                <td align="left" style="color: #6b7280; font-size: 13px; font-weight: 600; padding-left: 20px;">Paid for this upgrade</td>
+                <td align="right" style="color: #111827; font-size: 17px; font-weight: 700; padding-right: 20px;">₹${inr(upgrade.amountPaid)}</td>
+              </tr>
+            </table>
+
+            <div style="text-align: center; padding: 16px; background-color: #f9fafb; margin-top: 16px;">
+              <p style="margin: 0; color: #4b5563; font-size: 12px;">Open the attached PDF for your updated passes</p>
+              <p style="margin: 8px 0 0; color: #4b5563; font-size: 12px;">You can also see your tickets anytime in your <a href="${profileUrl}" style="color: #dc2626; text-decoration: none; font-weight: 600;">profile</a>.</p>
+            </div>
+          </div>
+        </div>
+      `,
+    attachments: [{ filename: `PM_Passes_${bookingId.split('-')[0]}.pdf`, content: pdfBase64 }],
+  });
+  if (sendError) throw new Error(`MAIL_UPGRADE_ERROR: ${sendError.message}`);
+}
+
 export async function sendAdminPaymentAlert(subject: string, body: string) {
   const { error: sendError } = await resend.emails.send({
     from: FROM,

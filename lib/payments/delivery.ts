@@ -9,6 +9,14 @@ export interface DeliveryDeps {
   getOrder(orderId: string): Promise<PaymentOrder | null>;
   updateOrder(orderId: string, patch: Partial<PaymentOrder>): Promise<void>;
   sendTicketEmail(order: PaymentOrder, to: string): Promise<void>;
+  /**
+   * "Congratulations, your ticket has been upgraded." Its own email, not the passes one: the
+   * buyer needs to be told WHICH pass changed and that the old QR is now dead.
+   *
+   * Optional only so a deployment or a test fake that never upgrades anything need not supply
+   * it — an upgrade order with no sender throws rather than being quietly marked as sent.
+   */
+  sendUpgradeEmail?(order: PaymentOrder, to: string): Promise<void>;
   sendMembershipEmail(to: string, orderId: string, paymentId: string): Promise<void>;
   sendMartEmail(to: string, plan: string, orderId: string, paymentId: string): Promise<void>;
   markBookingEmail(bookingId: string, status: 'SENT' | 'FAILED', attempts: number, at: string): Promise<void>;
@@ -57,6 +65,15 @@ export async function deliverOrderEmail(
     if (order.payment_type === 'EVENT_TICKET') await deps.sendTicketEmail(order, to);
     else if (order.payment_type === 'LIFETIME') await deps.sendMembershipEmail(to, orderId, paymentId);
     else if (order.payment_type === 'MART') await deps.sendMartEmail(to, order.plan || '', orderId, paymentId);
+    else if (order.payment_type === 'TICKET_UPGRADE') {
+      // Throws rather than falling through. Without a branch here an upgrade order reached the
+      // success path below and was recorded as SENT having sent nothing at all — the buyer paid
+      // and heard nothing, and the retry logic thought its work was done.
+      if (!deps.sendUpgradeEmail) throw new Error('No upgrade email sender configured');
+      await deps.sendUpgradeEmail(order, to);
+    } else {
+      throw new Error(`No email is defined for payment type ${order.payment_type}`);
+    }
 
     await deps.updateOrder(orderId, {
       email_status: 'SENT',
@@ -87,9 +104,21 @@ export async function deliverOrderEmail(
  * best-effort: it runs after the email is recorded as sent, and nothing in here can fail the delivery or
  * block it. A number that isn't on WhatsApp simply ends up as FAILED with Meta's reason.
  */
+/**
+ * Payment types whose WhatsApp message is the passes document.
+ *
+ * An upgrade sends the SAME Meta-approved template as a purchase, unchanged and saying nothing
+ * about the upgrade: the template's parameters are only name, event, date, venue, link and
+ * booking reference, and its attachment is the booking's current passes — which after an upgrade
+ * is exactly what the buyer should be holding. The congratulations wording lives in the email,
+ * where it costs no template approval.
+ */
+const WHATSAPP_PASS_TYPES: readonly string[] = ['EVENT_TICKET', 'TICKET_UPGRADE'];
+
 async function deliverWhatsApp(order: PaymentOrder, deps: DeliveryDeps): Promise<void> {
   if (!deps.sendTicketWhatsApp) return;
-  if (order.payment_type !== 'EVENT_TICKET' || !order.whatsapp_opt_in || order.whatsapp_status === 'SENT') return;
+  if (!WHATSAPP_PASS_TYPES.includes(order.payment_type)) return;
+  if (!order.whatsapp_opt_in || order.whatsapp_status === 'SENT') return;
   try {
     const res = await deps.sendTicketWhatsApp(order);
     await deps.updateOrder(order.razorpay_order_id, {

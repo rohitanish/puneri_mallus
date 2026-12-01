@@ -11,18 +11,21 @@ import {
   sendEventTicketEmail,
   sendMartSubscriptionEmail,
   sendPremiumMembershipEmail,
+  sendTicketUpgradeEmail,
   siteUrl,
 } from '@/lib/mail';
 import { BookingInsert, FulfilmentDeps, fulfilOrder } from './fulfil';
 import { DeliveryDeps, DeliveryOptions, deliverOrderEmail } from './delivery';
-import { nextMartExpiry } from './pricing';
+import { nextMartExpiry, needsCategoryPrices, passPriceLookup, sumPaid, sumExtraCharges, type CategoryPrice, type PricedPass } from './pricing';
 import { whatsappConfig, whatsappEnabled, sendTicketOnWhatsApp, maskNumber } from '@/lib/whatsapp';
 import { formatEventDate } from './format';
 import { groupSizeOf, progressOf } from './scan';
-import { fetchLogoBase64, generateTicketPdf } from './ticket-pdf';
-import { EventSnapshot, FulfilmentSource, GatewayPayment, OrderStatus, PaymentInputError, PaymentOrder } from './types';
+import { fetchLogoBase64, generateTicketPdf, pdfPasses } from './ticket-pdf';
+import { EventSnapshot, FulfilmentSource, GatewayPayment, IssuedTicket, OrderStatus, PaymentInputError, PaymentOrder } from './types';
 import { couponError, type Coupon } from './coupons';
 import { confirmInventory, expireStaleHolds, releaseInventory, reserveInventory, ReserveRequest } from './inventory';
+import { completeUpgrade } from './upgrade-server';
+import { upgradeDeps } from './upgrade-db';
 import { signTicket } from './ticket-signature';
 import { buildScanUrl } from './format';
 
@@ -413,6 +416,23 @@ export const fulfilmentDeps: FulfilmentDeps = {
     return confirmCoupon(reservationId, bookingId, discount, freeNumbers);
   },
 
+  /**
+   * Finish a paid upgrade. All the ordering and idempotency rules live in upgrade-server.ts;
+   * this only supplies the database.
+   */
+  async completeUpgrade(order, paymentId) {
+    const out = await completeUpgrade(order, paymentId, upgradeDeps(supabaseAdmin(), log));
+    log('UPGRADE_COMPLETED', {
+      orderId: order.razorpay_order_id,
+      bookingId: out.bookingId,
+      from: out.from,
+      to: out.to,
+      changed: out.changed,
+      seatFreed: out.seatFreed,
+    });
+    return out.bookingId;
+  },
+
   async alertAdmin(subject, body) {
     await sendAdminPaymentAlert(subject, body);
   },
@@ -428,7 +448,7 @@ async function buildAndSendTickets(
   event: EventSnapshot | null,
   pointsApplied: number,
   totalAmount: number,
-  payment?: { orderId?: string | null; paymentId?: string | null; totalPaidPaise?: number | null; paidAt?: Date | string | null },
+  payment?: { orderId?: string | null; paymentId?: string | null; totalPaidPaise?: number | null; extraCharge?: number | null; paidAt?: Date | string | null },
 ) {
   const logo = await fetchLogoBase64(baseUrl());
   const pdf = await generateTicketPdf({
@@ -447,6 +467,23 @@ async function buildAndSendTickets(
   await sendEventTicketEmail(to, bookingId, tickets, paid, pdf, event);
 }
 
+/**
+ * Per-pass prices for a booking, reading the categories only when the cart cannot price
+ * everything. All the actual rules live in pricing.ts; this is the query around them.
+ */
+async function passPrices(
+  db: ReturnType<typeof supabaseAdmin>,
+  eventId: string | null,
+  cart: readonly { categoryId: string; name: string; unitPrice: number }[] | null | undefined,
+  tickets: readonly PricedPass[],
+): Promise<(pass: PricedPass) => number> {
+  if (!eventId || !needsCategoryPrices(cart, tickets)) return passPriceLookup(cart);
+  const categories = ((await must(
+    db.from('event_ticket_categories').select('id, name, price').eq('event_id', eventId),
+  )) || []) as CategoryPrice[];
+  return passPriceLookup(cart, categories);
+}
+
 export const deliveryDeps: DeliveryDeps = {
   getOrder,
   updateOrder,
@@ -455,23 +492,124 @@ export const deliveryDeps: DeliveryDeps = {
     const booking = (await must(
       supabaseAdmin().from('ticket_bookings').select('id, tickets_data').eq('id', order.booking_id).single(),
     )) as { id: string; tickets_data: { categoryId?: string; categoryName: string; ticketNumber: string; groupSize?: number; groupSeats?: string[]; free?: boolean; couponCode?: string }[] };
-    // By category id first, name only as a fallback, so a renamed category cannot zero a price.
-    const byId = new Map((order.cart || []).map((l) => [l.categoryId, l.unitPrice]));
-    const byName = new Map((order.cart || []).map((l) => [l.name, l.unitPrice]));
-    const tickets = (booking.tickets_data || []).map((t) => ({
-      ...t,
-      // Free first: a coupon's pass shares its category with the paid ones, so the price
-      // lookup below cannot distinguish them and would charge for a gift.
-      unitPrice: (t as { free?: boolean }).free
-        ? 0
-        : (t.categoryId !== undefined ? byId.get(t.categoryId) : undefined) ?? byName.get(t.categoryName) ?? 0,
-    }));
+    const priceOf = await passPrices(supabaseAdmin(), order.event_id, order.cart, booking.tickets_data || []);
+    const tickets = (booking.tickets_data || []).map((t) => ({ ...t, unitPrice: priceOf(t) }));
+    // Every order on the booking, not just this one: a surcharge was added by whichever
+    // upgrade carried it, and this delivery may well be for a different order entirely.
+    //
+    // Deliberately not fatal. This is the live delivery path for ORDINARY sales, where the
+    // answer is almost always no extra charge and an unchanged total. Letting a failed read
+    // here throw would mark a perfectly good ticket email FAILED over a receipt line that is
+    // zero on every booking except an upgraded one. This is not papering over a missing
+    // column: the fallback is exactly how this function behaved before the line existed.
+    let allOrders: {
+      status?: string | null;
+      cart?: { upgradeSurcharge?: number; upgradeAdjustment?: number }[] | null;
+      amount_paise?: number | null;
+    }[] = [];
+    try {
+      const { data, error } = await supabaseAdmin()
+        .from('payment_orders').select('status, cart, amount_paise').eq('booking_id', booking.id);
+      if (error) throw new Error(error.message);
+      allOrders = (data || []) as typeof allOrders;
+    } catch (e) {
+      console.error('RECEIPT_ORDERS_READ_FAILED:', booking.id, e);
+    }
     await buildAndSendTickets(booking.id, to, tickets, order.event_snapshot, order.points_to_redeem, order.base_amount, {
       orderId: order.razorpay_order_id,
       paymentId: order.razorpay_payment_id,
-      totalPaidPaise: order.amount_paise,
+      totalPaidPaise: sumPaid(allOrders) || order.amount_paise,
+      extraCharge: sumExtraCharges(allOrders),
       paidAt: order.fulfilled_at,
     });
+  },
+
+  /**
+   * "Congratulations, your ticket has been upgraded."
+   *
+   * Prices the passes from the CATEGORIES rather than from the order's cart, unlike the passes
+   * email above. An upgrade order's cart holds one line for the difference paid, not the value
+   * of everything the buyer holds, so pricing from it would print the whole booking at the
+   * upgrade price. The categories are the only source that knows what each pass is worth.
+   *
+   * Sends the whole booking as it now stands. The retired pass is already REFUNDED, so it is
+   * filtered out here and simply absent from the PDF they keep.
+   */
+  async sendUpgradeEmail(order, to) {
+    const db = supabaseAdmin();
+    const booking = (await must(
+      db.from('ticket_bookings').select('id, tickets_data').eq('id', order.booking_id).single(),
+    )) as { id: string; tickets_data: IssuedTicket[] | null };
+
+    const swap = (await must(
+      db.from('ticket_upgrades')
+        .select('from_ticket_number, to_ticket_number')
+        .eq('razorpay_order_id', order.razorpay_order_id)
+        .limit(1)
+        .maybeSingle(),
+    )) as { from_ticket_number: string; to_ticket_number: string } | null;
+    if (!swap) throw new Error(`No upgrade was recorded for ${order.razorpay_order_id}`);
+
+    const categories = ((await must(
+      db.from('event_ticket_categories').select('id, name, price').eq('event_id', order.event_id),
+    )) || []) as { id: string; name: string; price: number }[];
+    const byId = new Map(categories.map((c) => [String(c.id), Number(c.price) || 0]));
+    const byName = new Map(categories.map((c) => [c.name, Number(c.price) || 0]));
+
+    const live = (booking.tickets_data || []).filter((t) => t.status !== 'REFUNDED');
+    const tickets = live.map((t) => ({
+      ...t,
+      unitPrice: t.free ? 0 : (t.categoryId !== undefined ? byId.get(String(t.categoryId)) : undefined) ?? byName.get(t.categoryName) ?? 0,
+    }));
+
+    // The receipt in this PDF lists every pass they now hold, so its total has to be
+    // everything they have paid for the booking — not just this upgrade's top-up, which would
+    // print a total below its own subtotal.
+    const bookingOrders = ((await must(
+      db.from('payment_orders').select('status, amount_paise, cart').eq('booking_id', order.booking_id),
+    )) || []) as {
+      status?: string | null;
+      amount_paise?: number | null;
+      cart?: { upgradeSurcharge?: number; upgradeAdjustment?: number }[] | null;
+    }[];
+    const paidPaise = sumPaid(bookingOrders);
+
+    const fresh = live.find((t) => t.ticketNumber === swap.to_ticket_number);
+    const retired = (booking.tickets_data || []).find((t) => t.ticketNumber === swap.from_ticket_number);
+
+    const logo = await fetchLogoBase64(baseUrl());
+    const pdf = await generateTicketPdf({
+      bookingId: booking.id,
+      purchaserEmail: to,
+      event: order.event_snapshot,
+      tickets,
+      pointsApplied: 0,
+      logoBase64: logo,
+      baseUrl: baseUrl(),
+      payment: {
+        orderId: order.razorpay_order_id,
+        paymentId: order.razorpay_payment_id,
+        totalPaidPaise: paidPaise || order.amount_paise,
+        extraCharge: sumExtraCharges(bookingOrders),
+        paidAt: order.fulfilled_at,
+      },
+      signTicket,
+    });
+
+    await sendTicketUpgradeEmail(
+      to,
+      booking.id,
+      {
+        from: swap.from_ticket_number,
+        fromCategory: retired?.categoryName || 'your previous category',
+        to: swap.to_ticket_number,
+        toCategory: fresh?.categoryName || 'your new category',
+        amountPaid: order.amount_paise / 100,
+      },
+      tickets,
+      pdf,
+      order.event_snapshot,
+    );
   },
 
   async sendTicketWhatsApp(order) {
@@ -557,7 +695,9 @@ export async function resendOrderEmail(orderId: string, opts: DeliveryOptions) {
 export async function resendBooking(bookingId: string, opts: { overrideEmail?: string; minIntervalMs?: number } = {}) {
   const db = supabaseAdmin();
   const order = (await must(
-    db.from('payment_orders').select('razorpay_order_id').eq('booking_id', bookingId).limit(1).maybeSingle(),
+    // The original purchase, not a later upgrade: a resend is a request for the passes, whereas
+    // the upgrade order's email is the congratulations note about one of them.
+    db.from('payment_orders').select('razorpay_order_id').eq('booking_id', bookingId).order('created_at', { ascending: true }).limit(1).maybeSingle(),
   )) as { razorpay_order_id: string } | null;
   if (order) {
     const res = await resendOrderEmail(order.razorpay_order_id, opts);
@@ -632,6 +772,12 @@ export interface BookingView {
     groupName?: string;
     /** The seats one group pass stands for, so the buyer can see all of what they paid for. */
     groupSeats?: string[];
+    /**
+     * Set only on a pass that was upgraded away, naming the pass that replaced it. An upgraded
+     * pass and a refunded one both read REFUNDED, and only this tells them apart — which matters,
+     * because calling an upgrade a refund tells the buyer they got money back when they paid more.
+     */
+    upgradedTo?: string;
     /** The signed link this pass's QR encodes. Built here because signing needs a server secret. */
     scanUrl: string;
   }[];
@@ -639,6 +785,8 @@ export interface BookingView {
   pointsApplied: number;
   /** Rupees actually charged including the gateway fee, when known (otherwise derived from the passes). */
   totalPaidPaise: number | null;
+  /** Rupees the box office added on top of the passes' list prices. Zero on an ordinary booking. */
+  extraCharge: number;
   payment: { orderId: string | null; paymentId: string | null; paidAt: string | null };
   /** Only reports what really happened: nothing is claimed unless the message was accepted by WhatsApp. */
   whatsapp: { optedIn: boolean; status: 'SENT' | 'FAILED' | 'SKIPPED' | null; to: string };
@@ -654,33 +802,25 @@ export async function loadBookingView(bookingId: string): Promise<(BookingView &
     event_id: string;
     status?: string;
     created_at?: string | null;
-    tickets_data: { categoryId?: string; categoryName: string; ticketNumber: string; status?: 'ISSUED' | 'CHECKED_IN' | 'REFUNDED'; groupSize?: number; admitted?: number; free?: boolean; couponCode?: string; group?: boolean; groupName?: string; groupSeats?: string[] }[] | null;
+    tickets_data: { categoryId?: string; categoryName: string; ticketNumber: string; status?: 'ISSUED' | 'CHECKED_IN' | 'REFUNDED'; groupSize?: number; admitted?: number; free?: boolean; couponCode?: string; group?: boolean; groupName?: string; groupSeats?: string[]; upgradedTo?: string }[] | null;
   } | null;
   if (!booking) return null;
 
-  const order = (await must(
-    db.from('payment_orders').select('*').eq('booking_id', bookingId).limit(1).maybeSingle(),
-  )) as PaymentOrder | null;
+  // EVERY order for this booking, oldest first.
+  //
+  // The FIRST one is the original purchase, and it alone decides the per-pass prices, the
+  // points, the WhatsApp opt-in and the payment reference. The TOTAL is a different question:
+  // an upgrade is a second charge against the same booking, so the amount paid is all of them
+  // added up. Reporting only the first told a buyer who had paid 1049 and then 972.96 that
+  // they paid 1049 — printed on a receipt that listed the dearer pass they had upgraded to, so
+  // the subtotal came out ABOVE the total with nothing in between to explain it.
+  const orders = ((await must(
+    db.from('payment_orders').select('*').eq('booking_id', bookingId).order('created_at', { ascending: true }),
+  )) || []) as PaymentOrder[];
+  const order = orders[0] ?? null;
+  const paidPaise = sumPaid(orders);
 
-  // Prices are looked up by category ID first and only fall back to the name. Matching on the
-  // name alone meant renaming a category silently printed every reissued pass at zero.
-  const priceById = new Map<string, number>();
-  const priceByName = new Map<string, number>();
-  if (order?.cart?.length) {
-    for (const l of order.cart) {
-      priceById.set(l.categoryId, l.unitPrice);
-      priceByName.set(l.name, l.unitPrice);
-    }
-  } else {
-    const categories = ((await must(db.from('event_ticket_categories').select('id, name, price').eq('event_id', booking.event_id))) ||
-      []) as { id: string; name: string; price: number }[];
-    for (const c of categories) {
-      priceById.set(c.id, c.price);
-      priceByName.set(c.name, c.price);
-    }
-  }
-  const priceOf = (t: { categoryId?: string; categoryName: string; free?: boolean }) =>
-    t.free ? 0 : (t.categoryId !== undefined ? priceById.get(t.categoryId) : undefined) ?? priceByName.get(t.categoryName) ?? 0;
+  const priceOf = await passPrices(db, booking.event_id, order?.cart, booking.tickets_data || []);
 
   return {
     id: booking.id,
@@ -699,6 +839,9 @@ export async function loadBookingView(bookingId: string): Promise<(BookingView &
       group: t.group === true ? true : undefined,
       groupName: t.groupName,
       groupSeats: t.groupSeats,
+      // Carried through so a caller can tell an upgraded pass from a genuinely refunded one.
+      // Both read REFUNDED, but only one of them means the buyer got money back.
+      upgradedTo: t.upgradedTo,
       status: t.status || 'ISSUED',
       groupSize: groupSizeOf(t.groupSize),
       admitted: progressOf({ status: t.status || 'ISSUED', groupSize: t.groupSize, admitted: t.admitted }).admitted,
@@ -706,7 +849,10 @@ export async function loadBookingView(bookingId: string): Promise<(BookingView &
     })),
     event: order?.event_snapshot ?? (await getEventSnapshot(booking.event_id)),
     pointsApplied: order?.points_to_redeem ?? 0,
-    totalPaidPaise: order?.amount_paise ?? null,
+    totalPaidPaise: paidPaise || order?.amount_paise || null,
+    // What the box office added on top across the whole booking. Separate from the total so
+    // the receipt can name it instead of hiding it inside the gateway fee.
+    extraCharge: sumExtraCharges(orders),
     whatsapp: { optedIn: !!order?.whatsapp_opt_in, status: order?.whatsapp_status ?? null, to: maskNumber(order?.whatsapp_to) },
     payment: {
       orderId: order?.razorpay_order_id ?? null,
@@ -724,11 +870,11 @@ export async function renderBookingPdf(bookingId: string): Promise<{ base64: str
     bookingId: view.id,
     purchaserEmail: view.email || '',
     event: view.event,
-    tickets: view.tickets.map((t) => ({ categoryName: t.categoryName, ticketNumber: t.ticketNumber, unitPrice: t.unitPrice, status: t.status, groupSize: t.groupSize, admitted: t.admitted, free: t.free, couponCode: t.couponCode })),
+    tickets: pdfPasses(view.tickets).map((t) => ({ categoryName: t.categoryName, ticketNumber: t.ticketNumber, unitPrice: t.unitPrice, status: t.status, groupSize: t.groupSize, groupSeats: t.groupSeats, admitted: t.admitted, free: t.free, couponCode: t.couponCode })),
     pointsApplied: view.pointsApplied,
     logoBase64: await fetchLogoBase64(baseUrl()),
     baseUrl: baseUrl(),
-    payment: { ...view.payment, totalPaidPaise: view.totalPaidPaise },
+    payment: { ...view.payment, totalPaidPaise: view.totalPaidPaise, extraCharge: view.extraCharge },
     signTicket,
   });
   return { base64, filename: `puneri-mallus-tickets-${view.id.split('-')[0]}.pdf` };
@@ -757,9 +903,23 @@ export async function listUserBookings(userId: string, limit = 50): Promise<Book
   if (!bookings.length) return [];
 
   const orders = ((await must(
-    db.from('payment_orders').select('booking_id, amount_paise, event_snapshot').in('booking_id', bookings.map((b) => b.id)),
-  )) || []) as { booking_id: string; amount_paise: number | null; event_snapshot: EventSnapshot | null }[];
-  const orderByBooking = new Map(orders.map((o) => [o.booking_id, o]));
+    db.from('payment_orders')
+      .select('booking_id, amount_paise, event_snapshot, created_at, status')
+      .in('booking_id', bookings.map((b) => b.id))
+      .order('created_at', { ascending: true }),
+  )) || []) as { booking_id: string; amount_paise: number | null; event_snapshot: EventSnapshot | null; status?: string | null }[];
+  // Every order a booking has, so its total can be the sum of them.
+  const ordersByBooking = new Map<string, typeof orders>();
+  for (const o of orders) {
+    const list = ordersByBooking.get(o.booking_id);
+    if (list) list.push(o);
+    else ordersByBooking.set(o.booking_id, [o]);
+  }
+  // The FIRST order for each booking, not whichever one the query happened to return last. A
+  // booking that has been upgraded has more than one, and an upgrade's amount is the price
+  // DIFFERENCE alone — letting it win showed a twenty-rupee top-up where the booking total goes.
+  const orderByBooking = new Map<string, (typeof orders)[number]>();
+  for (const o of orders) if (!orderByBooking.has(o.booking_id)) orderByBooking.set(o.booking_id, o);
 
   // Older bookings have no saved snapshot; read their events once each.
   const snapshots = new Map<string, EventSnapshot | null>();
@@ -782,8 +942,15 @@ export async function listUserBookings(userId: string, limit = 50): Promise<Book
       eventTime: ev?.time ?? null,
       eventLocation: ev?.location ?? null,
       status: b.status || 'CONFIRMED',
-      passes: Array.isArray(b.tickets_data) ? b.tickets_data.length : 0,
-      totalPaid: order?.amount_paise ? order.amount_paise / 100 : Number(b.amount_paid) || 0,
+      // Live passes only. One that was upgraded away stays on the booking so the gate can still
+      // recognise its old QR, but counting it here would tell the buyer they hold two passes
+      // when the first stopped working the moment they upgraded it.
+      passes: Array.isArray(b.tickets_data)
+        ? (b.tickets_data as { status?: string }[]).filter((t) => t?.status !== 'REFUNDED').length
+        : 0,
+      // Everything charged against this booking, upgrades included. The first order alone
+      // under-reported it the moment anybody upgraded.
+      totalPaid: sumPaid(ordersByBooking.get(b.id) || []) / 100 || (order?.amount_paise ? order.amount_paise / 100 : Number(b.amount_paid) || 0),
       createdAt: b.created_at,
     };
   });

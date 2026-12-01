@@ -1,7 +1,14 @@
 // Shared payment types. Kept free of Next/Supabase imports so the fulfilment
 // logic can be unit tested with in-memory fakes.
 
-export type PaymentType = 'EVENT_TICKET' | 'LIFETIME' | 'MART';
+/**
+ * TICKET_UPGRADE is a sale of the DIFFERENCE between two categories, not of a ticket. It
+ * reserves one seat in the target category the ordinary way and, once paid, swaps the buyer's
+ * pass over and gives the old seat back. It is a payment type of its own so that the webhook,
+ * the status poll and the five-minute reconcile all treat it like any other payment — which is
+ * what makes "paid, then closed the tab" complete correctly here too.
+ */
+export type PaymentType = 'EVENT_TICKET' | 'LIFETIME' | 'MART' | 'TICKET_UPGRADE';
 export type MartPlan = 'MONTHLY' | 'YEARLY' | 'LIFETIME';
 
 export type OrderStatus =
@@ -38,6 +45,40 @@ export interface CartLine {
   bundleRef?: string;
   /** The coupon that added it. */
   couponCode?: string;
+  /**
+   * On a TICKET_UPGRADE order only: the pass being replaced and the category it is leaving.
+   *
+   * Carried on the cart line because the line already holds the TARGET category's prefix and
+   * number width, so buildIssuedTickets formats the new pass number correctly with no special
+   * case. These two fields are the only thing it does not already know.
+   */
+  upgradeFrom?: string;
+  upgradeFromCategoryId?: string;
+  /**
+   * The two numbers that produced this upgrade's price, carried so the audit row can keep
+   * them. unitPrice is only their RESULT; once the category prices move, a result on its own
+   * can no longer be explained. Recording the parts is what makes a quote answerable months
+   * later, which is the whole reason ticket_upgrades has columns for them.
+   */
+  upgradeDifference?: number;
+  upgradeAdjustment?: number;
+  /**
+   * An extra charge the box office added to this one upgrade, in rupees.
+   *
+   * Separate from upgradeAdjustment, which is the organiser's standing rule for the pair of
+   * categories. The audit row stores the two added together, because what priced the upgrade
+   * is their sum; keeping them apart here is what makes that sum explainable afterwards.
+   */
+  upgradeSurcharge?: number;
+  /**
+   * Who operated the tool, for the audit row.
+   *
+   * Set by the server from the session, never from the request body: the browser does not get
+   * to choose what the audit says about it. Absent means the buyer acted on their own booking.
+   */
+  upgradeActor?: 'CUSTOMER' | 'ADMIN';
+  upgradeActorEmail?: string;
+  upgradeActorId?: string;
 }
 
 export interface EventSnapshot {
@@ -85,6 +126,28 @@ export interface IssuedTicket {
   groupSeats?: string[];
   /** The coupon that gave it, for the box office. Only set on a free pass. */
   couponCode?: string;
+  /**
+   * Upgrades, carried on both halves of the swap.
+   *
+   * An upgraded pass keeps `status: 'REFUNDED'` so that every guard which already refuses a
+   * voided pass refuses this one too, unchanged — the gate, the PDF, the resend, the box
+   * office. These fields change only what is SAID about it: "upgraded to FANPIT-012", not
+   * "refunded", which would be alarming and wrong since the holder paid more rather than
+   * getting money back. See lib/payments/upgrade.ts.
+   */
+  upgradedTo?: string;
+  upgradedFrom?: string;
+  upgradedAt?: string;
+  /**
+   * Gate state, written back onto the booking by applyScan (see scan.ts, ScanTicket).
+   *
+   * These have always been stored here — a part-admitted group pass carries its count between
+   * scans — but were never declared, so anything reading tickets_data as IssuedTicket could
+   * not see them without a cast. Optional: a pass nobody has scanned has none of them.
+   */
+  admitted?: number;
+  lastScanAt?: string;
+  entries?: { at: string; count: number }[];
 }
 
 export interface Allocation {

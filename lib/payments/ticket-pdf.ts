@@ -16,7 +16,7 @@ export interface TicketPdfInput {
   logoBase64: string | null;
   baseUrl: string;
   /** Known payment details make the receipt exact. Optional: without them the receipt is derived from the passes. */
-  payment?: { orderId?: string | null; paymentId?: string | null; totalPaidPaise?: number | null; paidAt?: Date | string | null };
+  payment?: { orderId?: string | null; paymentId?: string | null; totalPaidPaise?: number | null; extraCharge?: number | null; paidAt?: Date | string | null };
   /**
    * Signs each pass QR so a hand-made one is refused at the gate. Injected rather than imported
    * so this module stays free of secrets and testable on its own; the server passes
@@ -264,13 +264,18 @@ export async function buildTicketPdf(input: TicketPdfInput): Promise<jsPDF> {
 
     // A group part-way in says so, so the person holding it knows the pass is still live.
     const partial = isGroup(ticket.groupSize) && ticket.status !== 'CHECKED_IN' && (ticket.admitted || 0) > 0;
-    const status = ticket.status === 'CHECKED_IN'
-      ? { text: 'ALREADY CHECKED IN', color: AMBER }
-      : partial
-        ? { text: `${ticket.admitted} OF ${groupSizeOf(ticket.groupSize)} ADMITTED`, color: AMBER }
-        : ticket.free
-          ? { text: 'VALID FOR ENTRY - COMPLIMENTARY', color: GREEN }
-          : { text: 'VALID FOR ENTRY', color: GREEN };
+    // A refunded pass — or one upgraded away — had no branch here and fell through to a green
+    // "VALID FOR ENTRY" beside a QR the gate rejects. Documents are normally built without these
+    // passes at all; this is the backstop for the paths that do include them.
+    const status = ticket.status === 'REFUNDED'
+      ? { text: 'NO LONGER VALID', color: RED }
+      : ticket.status === 'CHECKED_IN'
+        ? { text: 'ALREADY CHECKED IN', color: AMBER }
+        : partial
+          ? { text: `${ticket.admitted} OF ${groupSizeOf(ticket.groupSize)} ADMITTED`, color: AMBER }
+          : ticket.free
+            ? { text: 'VALID FOR ENTRY - COMPLIMENTARY', color: GREEN }
+            : { text: 'VALID FOR ENTRY', color: GREEN };
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(7.5);
     doc.setCharSpace(0.4);
@@ -349,7 +354,7 @@ export async function buildTicketPdf(input: TicketPdfInput): Promise<jsPDF> {
   // ---- payment summary -------------------------------------------------------------------------------
   doc.addPage();
   header(doc, logoBase64, 'RECEIPT', `Booking ${ref}`);
-  const receipt = buildReceipt(tickets, pointsApplied, payment?.totalPaidPaise);
+  const receipt = buildReceipt(tickets, pointsApplied, payment?.totalPaidPaise, payment?.extraCharge ?? 0);
 
   let y = 56;
   label(doc, 'EVENT', M, y);
@@ -412,6 +417,11 @@ export async function buildTicketPdf(input: TicketPdfInput): Promise<jsPDF> {
   };
   row('Subtotal', formatRupees(receipt.subtotal));
   if (receipt.pointsApplied > 0) row('Tribe Points applied', `- ${formatRupees(receipt.pointsApplied)}`, GREEN);
+  // Only ever set when the buyer paid below list — a discounted or waived upgrade, or a member
+  // rate. Without it the page ended on a total smaller than the subtotal above it.
+  if (receipt.adjustment > 0) row('Discount applied', `- ${formatRupees(receipt.adjustment)}`, GREEN);
+  // Added at the counter, so it is named rather than left inside the gateway's line.
+  if (receipt.extraCharge > 0) row('Additional charge', `+ ${formatRupees(receipt.extraCharge)}`);
   row('Convenience fee (2.36%)', formatRupees(receipt.fee));
 
   y += 2;
@@ -521,6 +531,19 @@ export async function buildTicketPdf(input: TicketPdfInput): Promise<jsPDF> {
 }
 
 /** Builds the e-ticket PDF and returns it base64-encoded (what the email attaches). */
+/**
+ * The passes a document should show: the live ones.
+ *
+ * This document is what goes out on WhatsApp and on every resend, so a pass that was refunded or
+ * upgraded away must not sit beside the live ones — it carries a QR the gate refuses, and
+ * somebody will present it. If dropping them would leave nothing at all, everything is kept
+ * instead: a document with no passes is worse than one whose badges say they are dead.
+ */
+export function pdfPasses<T extends { status?: string }>(tickets: readonly T[]): T[] {
+  const live = tickets.filter((t) => t.status !== 'REFUNDED');
+  return live.length ? live : [...tickets];
+}
+
 export async function generateTicketPdf(input: TicketPdfInput): Promise<string> {
   const doc = await buildTicketPdf(input);
   return doc.output('datauristring').split(',')[1];

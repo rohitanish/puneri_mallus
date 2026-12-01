@@ -426,3 +426,125 @@ export function nextMartExpiry(plan: string | null, currentExpiry: string | null
   else if (plan === 'YEARLY') base.setFullYear(base.getFullYear() + 1);
   return base;
 }
+
+/** As much of a pass as pricing it needs to know. */
+export interface PricedPass {
+  categoryId?: string;
+  categoryName: string;
+  free?: boolean;
+}
+
+/** As much of a category as pricing a pass needs to know. */
+export interface CategoryPrice {
+  id: string;
+  name: string;
+  price: number;
+}
+
+/**
+ * Does this booking hold a pass the order's cart cannot price?
+ *
+ * Yes for an upgraded booking: the upgrade issued a pass in a category the original purchase
+ * never bought, so the cart has no line for it. Asking first means the category lookup only
+ * happens for the bookings that need it, and an ordinary booking costs no extra query.
+ */
+export function needsCategoryPrices(
+  cart: readonly { categoryId: string; name: string }[] | null | undefined,
+  tickets: readonly PricedPass[] | null | undefined,
+): boolean {
+  const byId = new Set((cart || []).map((l) => l.categoryId));
+  const byName = new Set((cart || []).map((l) => l.name));
+  return (tickets || []).some(
+    (t) => t && t.free !== true
+      && !(t.categoryId !== undefined && byId.has(t.categoryId))
+      && !byName.has(t.categoryName),
+  );
+}
+
+/**
+ * What each pass on a booking is worth.
+ *
+ * The cart prices what it bought — it carries the member discount and the coupon pricing that
+ * the category list knows nothing about — and the event's own prices fill the gaps, never the
+ * other way round. Without the fallback an upgraded pass priced at zero, printing the dearer
+ * pass the buyer had just paid extra for as though it were a giveaway.
+ *
+ * Looked up by category id first and only then by name, so renaming a category cannot zero a
+ * price. Free is checked before either: a coupon's pass shares its category with the paid ones,
+ * so the lookup cannot tell them apart and would charge for a gift.
+ */
+export function passPriceLookup(
+  cart: readonly { categoryId: string; name: string; unitPrice: number }[] | null | undefined,
+  categories?: readonly CategoryPrice[] | null,
+): (pass: PricedPass) => number {
+  const byId = new Map<string, number>();
+  const byName = new Map<string, number>();
+  for (const l of cart || []) {
+    byId.set(l.categoryId, Number(l.unitPrice) || 0);
+    byName.set(l.name, Number(l.unitPrice) || 0);
+  }
+  for (const c of categories || []) {
+    if (!byId.has(c.id)) byId.set(c.id, Number(c.price) || 0);
+    if (!byName.has(c.name)) byName.set(c.name, Number(c.price) || 0);
+  }
+  return (pass) =>
+    !pass || pass.free === true
+      ? 0
+      : (pass.categoryId !== undefined ? byId.get(pass.categoryId) : undefined)
+        ?? byName.get(pass.categoryName)
+        ?? 0;
+}
+
+/**
+ * What a booking has actually been charged, in paise, across every order against it.
+ *
+ * A booking used to have exactly one order. An upgrade adds a second — a charge for the price
+ * difference — so the amount paid is the sum, and reading only the first under-reported it the
+ * moment anybody upgraded. That number is printed on the receipt beside a list of the passes
+ * the buyer now holds, so getting it wrong produced a total lower than its own subtotal.
+ *
+ * FULFILLED only. A created-but-abandoned upgrade is not a payment, and counting one would
+ * show money the buyer never parted with; one that is PAID but not yet finished becomes
+ * FULFILLED within the five-minute sweep and is counted then, once the pass it bought really
+ * is theirs.
+ */
+/**
+ * Everything charged ON TOP of what a booking's passes list for, across all its orders, in
+ * RUPEES.
+ *
+ * Two things add to a price and both land here: the organiser's standing rule for a pair of
+ * categories, when they set it above the plain difference, and a one-off typed at the counter.
+ * Only the positive side of the rule counts — a negative one is a discount, and the receipt
+ * reconstructs those separately from the shortfall against the subtotal.
+ *
+ * It matters because the receipt has no other way to tell this money apart from the gateway's
+ * cut. Without it a 500 rupee charge prints as a 560 rupee "payment gateway fee".
+ *
+ * Only FULFILLED orders count, for the same reason sumPaid only counts those: an abandoned
+ * checkout never took anything. A booking upgraded twice adds both.
+ */
+export function sumExtraCharges(
+  orders: readonly {
+    status?: string | null;
+    cart?: { upgradeSurcharge?: number; upgradeAdjustment?: number }[] | null;
+  }[] | null | undefined,
+): number {
+  const total = (orders || [])
+    .filter((o) => o && o.status === 'FULFILLED')
+    .reduce(
+      (sum, o) => sum + (o.cart || []).reduce(
+        (s, l) => s + Math.max(0, Number(l?.upgradeAdjustment) || 0) + Math.max(0, Number(l?.upgradeSurcharge) || 0),
+        0,
+      ),
+      0,
+    );
+  return Math.round(total * 100) / 100;
+}
+
+export function sumPaid(
+  orders: readonly { status?: string | null; amount_paise?: number | null }[] | null | undefined,
+): number {
+  return (orders || [])
+    .filter((o) => o && o.status === 'FULFILLED')
+    .reduce((sum, o) => sum + (Number(o.amount_paise) || 0), 0);
+}

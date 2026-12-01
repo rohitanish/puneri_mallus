@@ -179,14 +179,18 @@ async function findReservation(
   categoryId: string,
   number: number,
 ): Promise<string | null> {
-  const { data: order } = await db
+  // EVERY order for the booking, not whichever row came back first. A booking can have several
+  // now: an upgrade adds its own, and the seat it bought is held by that reservation rather than
+  // the original sale's. Picking the wrong one handed void_ticket_number a reservation that does
+  // not hold the seat, and the void failed its own guard.
+  const { data: orders } = await db
     .from('payment_orders')
-    .select('reservation_id')
+    .select('reservation_id, created_at')
     .eq('booking_id', bookingId)
-    .limit(1)
-    .maybeSingle();
-  const fromOrder = (order as { reservation_id?: string } | null)?.reservation_id;
-  if (fromOrder) return fromOrder;
+    .order('created_at', { ascending: true });
+  const ours = ((orders || []) as { reservation_id?: string | null }[])
+    .map((o) => o.reservation_id)
+    .filter((r): r is string => !!r);
 
   const { data: held } = await db
     .from('ticket_numbers')
@@ -195,5 +199,10 @@ async function findReservation(
     .eq('number', number)
     .maybeSingle();
   const holder = (held as { reservation_id?: string } | null)?.reservation_id ?? null;
+
+  // Prefer the reservation that actually holds THIS seat, when it is one of the booking's own.
+  if (holder && ours.includes(holder)) return holder;
+  // Otherwise the original sale's, which is what this did before and is right for one order.
+  if (ours.length) return ours[0];
   return isCompReservation(holder) ? holder : null;
 }

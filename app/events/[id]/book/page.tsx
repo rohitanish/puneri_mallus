@@ -1145,6 +1145,7 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
                   <div className="min-w-0 flex-1">
                     <p className="text-[11px] font-black uppercase tracking-widest text-white">{VIP_ENQUIRY.title}</p>
                     <p className="text-[11px] text-zinc-400 font-medium leading-relaxed mt-1">{VIP_ENQUIRY.body}</p>
+                    <p className="text-[11px] text-zinc-400 font-medium leading-relaxed mt-1.5 pt-1.5 border-t border-white/5">{VIP_ENQUIRY.upgrade}</p>
                   </div>
                   <div className="shrink-0 flex gap-2">
                     <a

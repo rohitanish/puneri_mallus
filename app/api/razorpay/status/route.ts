@@ -1,4 +1,4 @@
-import { getRequestUser } from '@/lib/admin';
+import { checkAdminAccess, getRequestUser } from '@/lib/admin';
 import { NextResponse, after } from 'next/server';
 import { fulfilAndDeliver, getOrder } from '@/lib/payments/server';
 
@@ -16,7 +16,17 @@ export async function GET(req: Request) {
 
   try {
     let order = await getOrder(orderId);
-    if (!order || order.user_id !== user.id) return NextResponse.json({ error: 'Order not found' }, { status: 404 });
+
+    // The payer is not always the owner.
+    //
+    // A box office upgrade is paid by an admin on a booking that belongs to somebody else, so
+    // the order's user_id is the CUSTOMER while the caller is the operator. Matching on owner
+    // alone shut the one person who could finish it out of this route entirely: the pass stayed
+    // unupgraded, the money stayed captured, and the retry guard kept refusing because the
+    // order never left CREATED. An admin may poll any order; everyone else, only their own.
+    const owns = !!order && order.user_id === user.id;
+    const admin = owns ? false : (await checkAdminAccess()).isAdmin;
+    if (!order || (!owns && !admin)) return NextResponse.json({ error: 'Order not found' }, { status: 404 });
 
     if (['CREATED', 'FAILED', 'PAID', 'PROCESSING'].includes(order.status)) {
       const result = await fulfilAndDeliver(orderId, null, 'STATUS_POLL', { defer: after });

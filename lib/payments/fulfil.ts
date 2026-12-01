@@ -94,6 +94,19 @@ export interface FulfilmentDeps {
    */
   confirmCoupon?(reservationId: string, bookingId: string, discount: number, freeNumbers: string[]): Promise<boolean>;
 
+  /**
+   * Finish a paid TICKET_UPGRADE: make the new seat permanent, swap the pass over on the
+   * booking, and only then give the old seat back.
+   *
+   * All of that lives in lib/payments/upgrade-server.ts rather than here, so this file gains a
+   * branch and no logic. Must be idempotent — a webhook and a browser callback can both arrive
+   * — and must return the booking that was upgraded.
+   *
+   * Optional: an older deployment, or a test fake that never upgrades anything, simply does
+   * not supply it, and an upgrade order then refuses to fulfil rather than half-completing.
+   */
+  completeUpgrade?(order: PaymentOrder, paymentId: string): Promise<string>;
+
   alertAdmin(subject: string, body: string): Promise<void>;
   log(message: string, extra?: unknown): void;
   now(): Date;
@@ -512,6 +525,25 @@ export async function fulfilOrder(
       await deps.activateMembership(order, payment.id);
     } else if (order.payment_type === 'MART') {
       await deps.activateMart(order, payment.id);
+    } else if (order.payment_type === 'TICKET_UPGRADE') {
+      // Everything an upgrade does lives in upgrade-server.ts. It reaches this far for exactly
+      // one reason: so that an upgrade inherits the webhook retry, the status poll and the
+      // five-minute reconcile sweep that every other payment already gets, instead of
+      // depending on the buyer's browser surviving the redirect.
+      if (!deps.completeUpgrade) {
+        return await cannotDeliver(
+          deps,
+          order,
+          payment.id,
+          'UPGRADE_UNSUPPORTED',
+          'This deployment cannot complete ticket upgrades, so the pass was not changed.',
+        );
+      }
+      // Refuses rather than half-completes: the swap is all-or-nothing, and leaving a buyer
+      // charged with their old pass retired and no new one is the one outcome worth refunding
+      // over. A throw here lands in the catch below, which puts the order back to PAID for the
+      // next sweep to retry.
+      bookingId = await deps.completeUpgrade(order, payment.id);
     }
 
     // Every sale reaches the ledger, event tickets included. They used to be skipped, which

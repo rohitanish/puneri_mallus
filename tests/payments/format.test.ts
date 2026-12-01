@@ -133,3 +133,131 @@ describe('formatAmount', () => {
     expect(formatAmount(Infinity)).toBe('0');
   });
 });
+
+
+// ==========================================================================================
+// A receipt has to add up. The invariant, on every receipt we have ever issued:
+//
+//     subtotal - points - discount + fee === total
+//
+// Upgrades broke it. An upgraded pass is listed at what its category is worth, but the buyer
+// got there by buying a cheaper one and topping up — and that top-up can be discounted, or
+// waived by an organiser's rule, or the first pass bought at the member rate. The total then
+// came out BELOW its own subtotal with nothing in between, on the document the buyer keeps.
+describe('the receipt always balances', () => {
+  const balances = (r: ReturnType<typeof buildReceipt>) =>
+    Math.abs(Math.round((r.subtotal - r.pointsApplied - r.adjustment + r.fee) * 100) / 100 - r.total) < 0.011;
+
+  const fanPit = [{ categoryName: 'FAN PIT', unitPrice: 1999 }];
+
+  it('leaves an ordinary booking exactly as it always was', () => {
+    const r = buildReceipt([{ categoryName: 'REGULAR', unitPrice: 1049 }], 0, grossUpToPaise(1049));
+    expect(r.adjustment).toBe(0);
+    expect(r.subtotal).toBe(1049);
+    expect(balances(r)).toBe(true);
+  });
+
+  it('balances when the upgrade was paid for in full', () => {
+    const r = buildReceipt(fanPit, 0, grossUpToPaise(1049) + grossUpToPaise(950));
+    expect(r.adjustment).toBe(0);
+    expect(balances(r)).toBe(true);
+  });
+
+  it('names the waived amount when the organiser made the upgrade free', () => {
+    // They hold a 1999 pass having paid only for a 1049 one. The 950 they did not pay is a
+    // discount, and recovering it exactly is the test: a balanced receipt that invented the
+    // wrong number would be no better than an unbalanced one.
+    const r = buildReceipt(fanPit, 0, grossUpToPaise(1049));
+    expect(r.adjustment).toBeCloseTo(950, 1);
+    expect(r.fee).toBeGreaterThan(0);
+    expect(balances(r)).toBe(true);
+  });
+
+  it('recovers a member discount carried through an upgrade', () => {
+    // REGULAR at the member rate of 900 instead of 1049, then upgraded for the full 950.
+    const r = buildReceipt(fanPit, 0, grossUpToPaise(900) + grossUpToPaise(950));
+    expect(r.adjustment).toBeCloseTo(149, 0);
+    expect(balances(r)).toBe(true);
+  });
+
+  it('never reports a negative fee or a negative discount', () => {
+    for (const paise of [1, 100, 50000, grossUpToPaise(1999), 500000]) {
+      const r = buildReceipt(fanPit, 0, paise);
+      expect(r.fee).toBeGreaterThanOrEqual(0);
+      expect(r.adjustment).toBeGreaterThanOrEqual(0);
+      expect(balances(r)).toBe(true);
+    }
+  });
+
+  it('still balances with Tribe Points on top of a discount', () => {
+    const r = buildReceipt(fanPit, 200, grossUpToPaise(1049));
+    expect(r.pointsApplied).toBe(200);
+    expect(balances(r)).toBe(true);
+  });
+
+  it('balances when the amount paid is unknown and has to be derived', () => {
+    const r = buildReceipt(fanPit, 0, null);
+    expect(r.adjustment).toBe(0);
+    expect(balances(r)).toBe(true);
+  });
+});
+
+// ==========================================================================================
+// Money charged ON TOP of what the passes list for.
+//
+// The receipt balanced without this, which is exactly why it went unnoticed: the whole extra
+// charge simply landed in the gateway fee line. A Rs500 handling charge printed as a Rs560
+// "payment gateway fee" on a document the buyer keeps.
+describe('an extra charge on the receipt', () => {
+  const FANPIT = 1999;
+  const passes = [{ categoryName: 'FANPIT', unitPrice: FANPIT }];
+  // What a REGULAR buyer who upgraded to FANPIT has paid in total, grossed up, in paise.
+  const PAID_PLAIN = 204731;
+
+  it('gives the charge its own line instead of hiding it in the fee', () => {
+    const plain = buildReceipt(passes, 0, PAID_PLAIN);
+    const charged = buildReceipt(passes, 0, PAID_PLAIN + 10000, 100);
+    expect(charged.extraCharge).toBe(100);
+    // The fee moves only by the gateway's own cut on the extra, never by the extra itself.
+    expect(charged.fee - plain.fee).toBeLessThan(5);
+  });
+
+  it('still adds up, top to bottom, with the charge in it', () => {
+    const r = buildReceipt(passes, 0, PAID_PLAIN + 50000, 500);
+    const sum = r.subtotal - r.pointsApplied - r.adjustment + r.extraCharge + r.fee;
+    expect(Math.round(sum * 100) / 100).toBe(r.total);
+  });
+
+  it('is zero on every receipt that never had one', () => {
+    expect(buildReceipt(passes, 0, PAID_PLAIN).extraCharge).toBe(0);
+    expect(buildReceipt(passes, 0).extraCharge).toBe(0);
+  });
+
+  it('leaves an ordinary receipt identical to the paisa', () => {
+    // Passing zero must change nothing at all about a receipt already in somebody's inbox.
+    expect(buildReceipt(passes, 0, PAID_PLAIN, 0)).toEqual(buildReceipt(passes, 0, PAID_PLAIN));
+  });
+
+  it('never drives the fee negative, however wrong the figure handed in', () => {
+    const r = buildReceipt(passes, 0, PAID_PLAIN, 99999);
+    expect(r.fee).toBeGreaterThanOrEqual(0);
+    expect(r.extraCharge).toBeLessThanOrEqual(Math.round((r.total - r.base) * 100) / 100);
+    const sum = r.subtotal - r.pointsApplied - r.adjustment + r.extraCharge + r.fee;
+    expect(Math.round(sum * 100) / 100).toBe(r.total);
+  });
+
+  it('shows nothing extra when the buyer in fact paid less than list', () => {
+    // A waived upgrade with a small charge on top still nets out to a discount. The discount
+    // line already accounts for it, and the fee there is exact.
+    const r = buildReceipt(passes, 0, 117677, 100);
+    expect(r.extraCharge).toBe(0);
+    expect(r.adjustment).toBeGreaterThan(0);
+    const sum = r.subtotal - r.pointsApplied - r.adjustment + r.extraCharge + r.fee;
+    expect(Math.round(sum * 100) / 100).toBe(r.total);
+  });
+
+  it('ignores a nonsense figure rather than printing one', () => {
+    expect(buildReceipt(passes, 0, PAID_PLAIN, NaN).extraCharge).toBe(0);
+    expect(buildReceipt(passes, 0, PAID_PLAIN, -50).extraCharge).toBe(0);
+  });
+});

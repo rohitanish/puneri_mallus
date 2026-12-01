@@ -133,7 +133,14 @@ export async function POST(req: Request) {
           : result.code === 'ALREADY_USED' ? 409
           : result.code === 'PARTIAL_NOT_ALLOWED' ? 403
           : 400;
-        return NextResponse.json({ error: result.message, code: result.code, progress: result.progress, gate }, { status });
+        // upgradedTo rides along so the gate can point the volunteer at the pass that replaced
+        // this one. The message already names it; this is the same fact in a field the screen
+        // can lay out, and it is absent on an ordinary refusal.
+        return NextResponse.json(
+          { error: result.message, code: result.code, progress: result.progress, gate,
+            ...(result.upgradedTo ? { upgradedTo: result.upgradedTo } : {}) },
+          { status },
+        );
       }
 
       const { data: written, error: updateError } = await db

@@ -68,3 +68,22 @@ describe('what the notices say', () => {
     expect(HELP_NOTE.body.toLowerCase()).toContain('contact page');
   });
 });
+
+// ==========================================================================================
+describe('the enquiry card offers upgrades too', () => {
+  it('tells a pass holder they can move up by calling, on the same number', () => {
+    // Upgrades are real but the buyer cannot start one themselves yet. Without this line,
+    // somebody holding a REGULAR concludes the only way up is to buy a second pass outright.
+    expect(VIP_ENQUIRY.upgrade.toLowerCase()).toContain('upgrade');
+    expect(VIP_ENQUIRY.upgrade.toLowerCase()).toMatch(/call|whatsapp/);
+  });
+
+  it('says they pay only the difference, which is what the upgrade actually charges', () => {
+    expect(VIP_ENQUIRY.upgrade.toLowerCase()).toContain('difference');
+  });
+
+  it('leaves the VIP and bulk wording exactly as it was', () => {
+    expect(VIP_ENQUIRY.body).toContain(SUPPORT_PHONE);
+    expect(VIP_ENQUIRY.title.toLowerCase()).toContain('vip');
+  });
+});

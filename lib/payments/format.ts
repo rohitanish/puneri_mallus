@@ -1,7 +1,7 @@
 // Pure formatting helpers shared by the ticket PDF, the ticket page and the checkout page,
 // so a date, an amount or a QR link looks and behaves the same everywhere. No server-only imports.
 
-import { grossUpToPaise } from './pricing';
+import { GATEWAY_FEE_RATE, grossUpToPaise } from './pricing';
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -82,6 +82,29 @@ export interface Receipt {
   subtotal: number;      // rupees, after member rate, before points and fee
   pointsApplied: number; // rupees
   base: number;          // subtotal - points
+  /**
+   * Rupees off, when the buyer paid less than the passes list for.
+   *
+   * An upgraded pass is listed at what its category is worth, but the buyer reached it by
+   * paying for a cheaper one and then topping up — and that top-up can be discounted, or
+   * waived entirely by an organiser's rule, or the original pass can have been bought at the
+   * member rate. Without a line for the difference the receipt simply ended with a total lower
+   * than its own subtotal and nothing in between to explain it.
+   *
+   * Zero on every ordinary booking, where the total is exactly the grossed-up subtotal.
+   */
+  adjustment: number;
+  /**
+   * Rupees the box office added on top of what the passes list for.
+   *
+   * Today that is an upgrade surcharge: a handling charge, a reprint, something agreed at the
+   * counter. It has to have a line of its own because the alternative is the fee line
+   * swallowing it — a 500 rupee charge printing as a 560 rupee "gateway fee" on a document the
+   * buyer keeps, which is both wrong and the sort of thing that gets screenshotted.
+   *
+   * Zero on every ordinary booking.
+   */
+  extraCharge: number;
   fee: number;           // gateway fee in rupees
   total: number;         // what the buyer paid, in rupees
 }
@@ -95,6 +118,7 @@ export function buildReceipt(
   tickets: { categoryName: string; unitPrice: number; free?: boolean; couponCode?: string }[],
   pointsApplied: number,
   totalPaidPaise?: number | null,
+  extraCharge = 0,
 ): Receipt {
   const byName = new Map<string, ReceiptLine>();
   for (const t of tickets) {
@@ -116,8 +140,38 @@ export function buildReceipt(
   const base = Math.round((subtotal - points) * 100) / 100;
   const paise = totalPaidPaise && totalPaidPaise > 0 ? totalPaidPaise : grossUpToPaise(base);
   const total = paise / 100;
-  const fee = Math.max(0, Math.round((total - base) * 100) / 100);
-  return { lines, subtotal, pointsApplied: points, base, fee, total };
+
+  // Anything the box office added on top, taken out before the fee is worked out. Capped at
+  // the excess over the subtotal so it can never drive the fee negative, and zero whenever the
+  // buyer paid less than list — there the surcharge has already been absorbed into a smaller
+  // discount below, and the fee there is exact.
+  const extra = Number.isFinite(extraCharge) && extraCharge > 0
+    ? Math.min(Math.round(extraCharge * 100) / 100, Math.max(0, Math.round((total - base) * 100) / 100))
+    : 0;
+
+  // Normally the charge is the subtotal grossed up, so the whole difference is the gateway's
+  // cut. Left exactly as it was, to the paisa, for every receipt that has ever been issued —
+  // extra is zero unless somebody deliberately added a charge.
+  if (total >= base) {
+    const fee = Math.max(0, Math.round((total - base - extra) * 100) / 100);
+    return { lines, subtotal, pointsApplied: points, base, adjustment: 0, extraCharge: extra, fee, total };
+  }
+
+  // Paid LESS than the passes list for. Undo the gross-up at the rate checkout applied it to
+  // find what actually reached us, and the shortfall against the subtotal is the discount.
+  // Splitting it this way keeps the fee honest too, rather than clamping it to zero and
+  // leaving the receipt unable to add up at all.
+  const net = Math.round(total * (1 - GATEWAY_FEE_RATE) * 100) / 100;
+  return {
+    lines,
+    subtotal,
+    pointsApplied: points,
+    base,
+    adjustment: Math.max(0, Math.round((base - net) * 100) / 100),
+    extraCharge: 0,
+    fee: Math.max(0, Math.round((total - net) * 100) / 100),
+    total,
+  };
 }
 
 /** jsPDF's built-in fonts only cover Latin-1 and a few punctuation marks; drop anything else instead of printing garbage. */

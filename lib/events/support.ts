@@ -20,10 +20,18 @@ export const SUPPORT_WHATSAPP_HREF = `https://wa.me/${SUPPORT_PHONE_E164}`;
  * VIP and bulk passes are not sold through the box office: they are arranged by hand, because
  * they usually come with seating, timing or invoicing that a checkout cannot ask about. Said
  * plainly on the pass list so nobody concludes we have none.
+ *
+ * Upgrades sit on the same line for the same reason. Moving a pass up a category is a real
+ * supported thing — the seat is swapped, the old QR stops working and a new one is issued — but
+ * the buyer cannot start it themselves yet, so the way to ask is to ring. Saying so here stops
+ * somebody who already holds a REGULAR concluding they have to buy a second pass outright.
  */
 export const VIP_ENQUIRY = {
   title: 'Looking for VIP or bulk passes?',
   body: `Those are arranged personally. Call or WhatsApp ${SUPPORT_PHONE} and we will sort it out.`,
+  upgrade:
+    'Want to upgrade a pass you already have? Call or WhatsApp the same number — you pay only '
+    + 'the difference and we send you a fresh pass.',
 } as const;
 
 /** Shown on the terms screen, where someone stuck has not yet reached anything else. */

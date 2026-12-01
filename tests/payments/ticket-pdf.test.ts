@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import QRCode from 'qrcode';
-import { buildTicketPdf, generateTicketPdf, TicketPdfInput } from '@/lib/payments/ticket-pdf';
+import { buildTicketPdf, generateTicketPdf, pdfPasses, TicketPdfInput } from '@/lib/payments/ticket-pdf';
 import { TERMS } from '@/lib/events/terms';
 import { SUPPORT_EMAIL, SUPPORT_PHONE } from '@/lib/events/support';
 import { MAX_TICKET_NOTES } from '@/lib/events/description';
@@ -146,6 +146,25 @@ describe('ticket PDF', () => {
     const all = drawn.join('\n');
     expect(all).toContain('ALREADY CHECKED IN');
     expect(all).toContain('VALID FOR ENTRY');
+  });
+
+  it('shows an upgraded-away pass as dead, never as valid for entry', async () => {
+    // Before this, REFUNDED had no branch and fell through to a green "VALID FOR ENTRY" printed
+    // beside a QR the gate rejects. Somebody would have been turned away at the door holding a
+    // pass their own document called valid.
+    const { drawn } = captureText();
+    await buildTicketPdf({ ...base, tickets: [{ ...base.tickets[0], status: 'REFUNDED' }, base.tickets[1]] });
+    const pages = drawn.join('\n');
+    expect(pages).toContain('NO LONGER VALID');
+    expect(pages).toContain('VALID FOR ENTRY'); // the live pass beside it is unaffected
+  });
+
+  it('never calls a refunded pass complimentary either', async () => {
+    const { drawn } = captureText();
+    await buildTicketPdf({ ...base, tickets: [{ ...base.tickets[0], status: 'REFUNDED', free: true }] });
+    const all = drawn.join('\n');
+    expect(all).toContain('NO LONGER VALID');
+    expect(all).not.toContain('VALID FOR ENTRY');
   });
 
   it('still builds without payment details (older bookings) and derives the receipt', async () => {
@@ -461,5 +480,44 @@ describe('the seats a group pass holds, on the PDF', () => {
       tickets: [{ categoryName: 'REGULAR', ticketNumber: 'REGULAR-055', unitPrice: 875, groupSize: 5 }],
     });
     expect(drawn.join('\n')).not.toContain('SEATS');
+  });
+});
+
+// ==========================================================================================
+describe('which passes a document shows', () => {
+  const live = { categoryName: 'FANPIT', ticketNumber: 'FANPIT-012', status: 'ISSUED' };
+  const dead = { categoryName: 'REGULAR', ticketNumber: 'REGULAR-055', status: 'REFUNDED' };
+
+  it('leaves out a pass that was refunded or upgraded away', () => {
+    // This document goes out on WhatsApp and on every resend. A dead QR sitting beside the live
+    // ones is a pass somebody will present at the gate and be turned away holding.
+    expect(pdfPasses([dead, live]).map((t) => t.ticketNumber)).toEqual(['FANPIT-012']);
+  });
+
+  it('keeps an untouched booking exactly as it is, in order', () => {
+    const three = [live, { ...live, ticketNumber: 'FANPIT-013' }, { ...live, ticketNumber: 'FANPIT-014' }];
+    expect(pdfPasses(three)).toEqual(three);
+  });
+
+  it('treats a pass with no status as live, because older bookings have none', () => {
+    const older: { categoryName: string; ticketNumber: string; status?: string } = { categoryName: 'VIP', ticketNumber: 'VIP011' };
+    expect(pdfPasses([older])).toEqual([older]);
+  });
+
+  it('keeps a checked-in pass, which is still a real pass', () => {
+    const used = { ...live, status: 'CHECKED_IN' };
+    expect(pdfPasses([used])).toEqual([used]);
+  });
+
+  it('keeps everything rather than produce a document with no passes at all', () => {
+    // A fully refunded booking still has to render something. The badge then says NO LONGER
+    // VALID, which is honest; an empty PDF just looks broken.
+    expect(pdfPasses([dead])).toEqual([dead]);
+  });
+
+  it('never mutates what it was given', () => {
+    const input = [dead, live];
+    pdfPasses(input);
+    expect(input).toEqual([dead, live]);
   });
 });

@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getRequestUser } from '@/lib/admin';
+import { checkAdminAccess, getRequestUser } from '@/lib/admin';
 import { fulfilmentDeps, getOrder, releaseReservation, supabaseAdmin, updateOrderIfStatus } from '@/lib/payments/server';
 import { hasLivePaymentAttempt } from '@/lib/payments/fulfil';
 import { RATE_RULES, rateKey, rateLimit } from '@/lib/rate-limit';
@@ -30,7 +30,14 @@ export async function POST(req: Request) {
   }
 
   const order = await getOrder(orderId);
-  if (!order || order.user_id !== user.id) {
+
+  // An admin counts as the caller too: a box office upgrade is paid by the operator on a
+  // booking owned by the guest, so owner-only matching left nobody able to cancel it. The
+  // checks below are unchanged and do the real work -- only a CREATED order with no live
+  // payment attempt is ever released, whoever is asking.
+  const owns = !!order && order.user_id === user.id;
+  const admin = owns ? false : (await checkAdminAccess()).isAdmin;
+  if (!order || (!owns && !admin)) {
     // Same answer as a missing order, so order ids cannot be probed.
     return NextResponse.json({ error: 'Order not found' }, { status: 404 });
   }

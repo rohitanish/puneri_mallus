@@ -18,7 +18,9 @@ type View = {
   id: string; email: string | null; status: string; createdAt: string | null;
   tickets: Pass[];
   event: { title?: string; date?: string; time?: string; location?: string } | null;
-  pointsApplied: number; totalPaidPaise: number | null;
+  /** Passes that were moved up a category. The old one is no longer listed above. */
+  upgraded?: { from: string; to: string }[];
+  pointsApplied: number; totalPaidPaise: number | null; extraCharge?: number;
   payment: { orderId: string | null; paymentId: string | null; paidAt: string | null };
   whatsapp?: { optedIn: boolean; status: 'SENT' | 'FAILED' | 'SKIPPED' | null; to: string };
 };
@@ -119,7 +121,7 @@ export default function TicketSuccessPage({ params }: { params: Promise<{ bookin
   const refunded = view.status === 'REFUNDED';
   const total = view.tickets.length;
   const pass = view.tickets[active];
-  const receipt = buildReceipt(view.tickets, view.pointsApplied, view.totalPaidPaise);
+  const receipt = buildReceipt(view.tickets, view.pointsApplied, view.totalPaidPaise, view.extraCharge ?? 0);
   const partial = isGroup(pass.groupSize) && pass.status === 'ISSUED' && pass.admitted > 0;
   const st = partial
     ? { label: `${pass.admitted} of ${pass.groupSize} admitted`, cls: STATUS_STYLE.CHECKED_IN.cls }
@@ -151,6 +153,26 @@ export default function TicketSuccessPage({ params }: { params: Promise<{ bookin
             </div>
             <p className="text-[10px] font-black uppercase tracking-widest text-zinc-400 leading-relaxed">
               Your official PDF passes have been dispatched to <span className="text-white break-words">{view.email}</span>{view.whatsapp?.status === 'SENT' ? <> and on WhatsApp to <span className="text-white">{view.whatsapp.to}</span></> : view.whatsapp?.optedIn && view.whatsapp.status === null ? ' and are on their way on WhatsApp' : ''}.
+            </p>
+          </div>
+        )}
+
+        {/* An upgraded pass is no longer in the list above, and saying nothing about it would
+            leave the buyer wondering where the number on their old email went. */}
+        {!!view.upgraded?.length && (
+          <div className="bg-green-500/5 border border-green-500/20 rounded-2xl p-4 mb-8 animate-in slide-in-from-bottom-6 duration-700 delay-100">
+            <p className="text-[10px] font-black uppercase tracking-widest text-green-400 mb-1.5">
+              {view.upgraded.length > 1 ? 'Passes upgraded' : 'Pass upgraded'}
+            </p>
+            {view.upgraded.map((u) => (
+              <p key={u.from} className="text-[11px] text-zinc-400 font-medium leading-relaxed">
+                <span className="line-through text-zinc-600">{u.from}</span>
+                {' → '}
+                <span className="text-white font-bold">{u.to}</span>
+              </p>
+            ))}
+            <p className="text-[10px] text-zinc-500 leading-relaxed mt-1.5">
+              Use the new pass at the gate. The old one no longer works.
             </p>
           </div>
         )}
@@ -224,6 +246,8 @@ export default function TicketSuccessPage({ params }: { params: Promise<{ bookin
               </div>
             ))}
             {receipt.pointsApplied > 0 && <div className="flex justify-between text-green-400"><span>Loyalty points</span><span className="font-bold">- {formatRupees(receipt.pointsApplied)}</span></div>}
+            {receipt.adjustment > 0 && <div className="flex justify-between text-green-400"><span>Discount applied</span><span className="font-bold">- {formatRupees(receipt.adjustment)}</span></div>}
+            {receipt.extraCharge > 0 && <div className="flex justify-between text-zinc-400"><span>Additional charge</span><span>+ {formatRupees(receipt.extraCharge)}</span></div>}
             {receipt.fee > 0 && <div className="flex justify-between text-zinc-400"><span>Payment gateway fee</span><span>{formatRupees(receipt.fee)}</span></div>}
             <div className="flex justify-between border-t border-white/10 pt-3 mt-3 text-sm font-black text-white"><span>Total paid</span><span>{formatRupees(receipt.total)}</span></div>
           </div>

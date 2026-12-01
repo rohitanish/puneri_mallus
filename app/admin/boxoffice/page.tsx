@@ -3,7 +3,7 @@ import { useState, useEffect } from 'react';
 import { 
   Ticket, Loader2, ArrowLeft, Users, 
   PauseCircle, PlayCircle, IndianRupee, ShieldCheck, Search, Mail,
-  DoorOpen, UserCheck, UserX, CircleDashed, ScanLine, Gift, BadgePercent, Boxes, Check
+  DoorOpen, UserCheck, UserX, CircleDashed, ScanLine, Gift, BadgePercent, Boxes, Check, TrendingUp
 } from 'lucide-react';
 import Link from 'next/link';
 import { useAlert } from '@/context/AlertContext';
@@ -15,6 +15,7 @@ import CompPassIssuer from '@/components/admin/CompPassIssuer';
 import SalePhaseControl from '@/components/admin/SalePhaseControl';
 import BundleManager from '@/components/admin/BundleManager';
 import CouponManager from '@/components/admin/CouponManager';
+import UpgradePassDialog from '@/components/admin/UpgradePassDialog';
 
 export default function BoxOfficeDashboard() {
   const [events, setEvents] = useState<any[]>([]);
@@ -241,6 +242,21 @@ export default function BoxOfficeDashboard() {
       setCheckingIn(null);
     }
   };
+
+  /**
+   * Move one pass up a category.
+   *
+   * The guest pays the difference here and now. Deliberately a dialog rather than a confirm():
+   * what they can move to, how much each one costs and how many seats are left all have to be
+   * read before anyone commits, and the prices come from the server so the counter can never
+   * quote a figure the checkout then disagrees with.
+   */
+  // Which pass the upgrade dialog is open on. Typed to exactly what the dialog reads rather
+  // than to the row it came from: the row is the box office's own loose shape, and widening it
+  // here would let a change to that query break the dialog silently.
+  const [upgrading, setUpgrading] = useState<
+    { booking: { id: string; email?: string | null; full_name?: string | null }; ticketNumber: string } | null
+  >(null);
 
   // Attendance is worked out once per booking and reused by the filter, the counts and the row.
   const withAttendance = (dashboardData?.bookings || []).map((b: any) => ({
@@ -596,6 +612,23 @@ export default function BoxOfficeDashboard() {
                                         : <Check size={13} />}
                                     </button>
                                   )}
+                                  {/* Upgrade this one pass. Named rather than an icon: moving a
+                                      guest up a category is a money decision taken at a counter
+                                      with somebody waiting, and an unlabelled arrow beside a
+                                      tick and a cross reads as neither. Only offered on a pass
+                                      that could actually move: not voided, not already through
+                                      the gate, not a group pass and not a giveaway. The dialog
+                                      checks all of it again server-side — this is only about not
+                                      offering a button that can lead nowhere. */}
+                                  {t.status === 'ISSUED' && progressOf(t).admitted === 0 && !t.group && !t.free && (
+                                    <button
+                                      onClick={() => setUpgrading({ booking, ticketNumber: t.ticketNumber })}
+                                      title={`Upgrade ${t.ticketNumber} to a better category`}
+                                      className="inline-flex items-center gap-1 text-[9px] font-black uppercase tracking-widest text-sky-400 border border-sky-500/30 bg-sky-500/10 rounded-lg px-2 py-1 hover:bg-sky-500 hover:text-black hover:border-sky-500 transition-all active:scale-95"
+                                    >
+                                      <TrendingUp size={10} /> Upgrade
+                                    </button>
+                                  )}
                                   {t.status !== 'REFUNDED' && (
                                     <button
                                       onClick={() => voidPass(booking, t.ticketNumber)}
@@ -661,6 +694,15 @@ export default function BoxOfficeDashboard() {
           </div>
         )}
       </div>
+
+      {upgrading && (
+        <UpgradePassDialog
+          booking={upgrading.booking}
+          ticketNumber={upgrading.ticketNumber}
+          onClose={() => setUpgrading(null)}
+          onUpgraded={() => { if (selectedEventId) fetchDashboard(selectedEventId); }}
+        />
+      )}
     </div>
   );
 }

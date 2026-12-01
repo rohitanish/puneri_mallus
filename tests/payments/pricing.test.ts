@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { grossUpToPaise, martPlanPrice, membershipPrice, nextMartExpiry, quoteEventCart, TicketCategory } from '@/lib/payments/pricing';
+import { grossUpToPaise, martPlanPrice, membershipPrice, needsCategoryPrices, nextMartExpiry, passPriceLookup, quoteEventCart, sumExtraCharges, sumPaid, TicketCategory } from '@/lib/payments/pricing';
 
 const categories: TicketCategory[] = [
   { id: 'vip', name: 'VIP', prefix: 'VIP', price: 1000, capacity: 10, sold: 8, active: true },
@@ -424,5 +424,178 @@ describe('a coupon scoped to bundles', () => {
     const flat = { ...perBundle(1), scope: 'INDIVIDUAL' };
     const q = quote({ bundleCart: { b1: 3 }, coupon: flat });
     expect(q.lines.find((l: any) => l.free)!.qty).toBe(1);
+  });
+});
+
+
+// ==========================================================================================
+// Pricing a pass the order's cart never bought.
+//
+// An upgrade issues a pass in a category the original purchase did not buy, so the cart has
+// no line for it. Falling through to zero printed the dearer pass the buyer had just paid
+// extra for as a giveaway, on their ticket page and in every PDF they re-downloaded.
+describe('pricing a pass the cart never bought', () => {
+  const cart = [{ categoryId: 'reg', name: 'REGULAR', unitPrice: 1049 }];
+  const cats = [
+    { id: 'reg', name: 'REGULAR', price: 1049 },
+    { id: 'fan', name: 'FAN PIT', price: 1999 },
+  ];
+
+  it('spots that an upgraded booking needs the category prices', () => {
+    const after = [
+      { categoryId: 'reg', categoryName: 'REGULAR' },
+      { categoryId: 'fan', categoryName: 'FAN PIT' },
+    ];
+    expect(needsCategoryPrices(cart, after)).toBe(true);
+  });
+
+  it('asks for nothing extra on an ordinary booking', () => {
+    // The query behind this must not fire for the bookings that do not need it.
+    expect(needsCategoryPrices(cart, [{ categoryId: 'reg', categoryName: 'REGULAR' }])).toBe(false);
+  });
+
+  it('prices the upgraded pass at what the category is worth, not zero', () => {
+    const priceOf = passPriceLookup(cart, cats);
+    expect(priceOf({ categoryId: 'fan', categoryName: 'FAN PIT' })).toBe(1999);
+  });
+
+  it('still honours what the buyer actually paid for the original pass', () => {
+    // The cart wins over the category list: it carries the member discount and the coupon
+    // pricing that the category never knew about.
+    const discounted = [{ categoryId: 'reg', name: 'REGULAR', unitPrice: 900 }];
+    const priceOf = passPriceLookup(discounted, cats);
+    expect(priceOf({ categoryId: 'reg', categoryName: 'REGULAR' })).toBe(900);
+  });
+
+  it('keeps a coupon pass free even though its category costs money', () => {
+    const priceOf = passPriceLookup(cart, cats);
+    expect(priceOf({ categoryId: 'fan', categoryName: 'FAN PIT', free: true })).toBe(0);
+  });
+
+  it('does not treat a free pass as needing a price lookup', () => {
+    expect(needsCategoryPrices(cart, [{ categoryId: 'fan', categoryName: 'FAN PIT', free: true }])).toBe(false);
+  });
+
+  it('falls back to the name when the category was given a new id', () => {
+    const priceOf = passPriceLookup(null, cats);
+    expect(priceOf({ categoryName: 'FAN PIT' })).toBe(1999);
+  });
+
+  it('prefers the id over the name, so a renamed category cannot zero a price', () => {
+    const renamed = [{ id: 'fan', name: 'FANPIT (RENAMED)', price: 1999 }];
+    const priceOf = passPriceLookup(null, renamed);
+    expect(priceOf({ categoryId: 'fan', categoryName: 'FAN PIT' })).toBe(1999);
+  });
+
+  it('returns zero only when nothing anywhere knows the price', () => {
+    const priceOf = passPriceLookup(cart, cats);
+    expect(priceOf({ categoryId: 'ghost', categoryName: 'GONE' })).toBe(0);
+  });
+
+  it('copes with a booking that has no cart at all', () => {
+    const priceOf = passPriceLookup(null, cats);
+    expect(priceOf({ categoryId: 'reg', categoryName: 'REGULAR' })).toBe(1049);
+    expect(needsCategoryPrices(null, [{ categoryId: 'reg', categoryName: 'REGULAR' }])).toBe(true);
+  });
+});
+
+
+// ==========================================================================================
+// What a booking has been charged, once it can have more than one order.
+describe('the total a booking has been charged', () => {
+  const sale = { status: 'FULFILLED', amount_paise: 107374 };     // REGULAR, 1049 + fee
+  const upgrade = { status: 'FULFILLED', amount_paise: 97296 };   // to FAN PIT, 950 + fee
+
+  it('adds the upgrade to the original sale', () => {
+    // The receipt lists the FAN PIT pass they now hold. A total of 1073.74 beside a 1999
+    // subtotal reads as an error; 2046.70 is what they actually paid.
+    expect(sumPaid([sale, upgrade])).toBe(204670);
+  });
+
+  it('leaves an ordinary one-order booking exactly as it was', () => {
+    expect(sumPaid([sale])).toBe(107374);
+  });
+
+  it('ignores an upgrade the buyer started and abandoned', () => {
+    // A held seat and a Razorpay window they closed. No money moved, so none is reported.
+    expect(sumPaid([sale, { status: 'CREATED', amount_paise: 97296 }])).toBe(107374);
+  });
+
+  it('ignores a failed payment', () => {
+    expect(sumPaid([sale, { status: 'FAILED', amount_paise: 97296 }])).toBe(107374);
+  });
+
+  it('waits for a paid-but-unfinished upgrade to actually finish', () => {
+    // PAID means the money is through but the swap has not run. Counting it would bill them
+    // for a pass they are not yet holding; the five-minute sweep flips it and it counts then.
+    expect(sumPaid([sale, { status: 'PAID', amount_paise: 97296 }])).toBe(107374);
+  });
+
+  it('adds up a chain of two upgrades', () => {
+    expect(sumPaid([sale, upgrade, { status: 'FULFILLED', amount_paise: 51209 }])).toBe(255879);
+  });
+
+  it('copes with nothing, and with rubbish amounts', () => {
+    expect(sumPaid([])).toBe(0);
+    expect(sumPaid(null)).toBe(0);
+    expect(sumPaid([{ status: 'FULFILLED', amount_paise: null }])).toBe(0);
+  });
+});
+
+// ==========================================================================================
+// What was charged on top of the passes' own prices, across a booking.
+describe('sumExtraCharges', () => {
+  const paid = (cart: Record<string, number>[]) => ({ status: 'FULFILLED', cart });
+
+  it('is zero for an ordinary booking', () => {
+    expect(sumExtraCharges([paid([{}])])).toBe(0);
+    expect(sumExtraCharges([])).toBe(0);
+    expect(sumExtraCharges(null)).toBe(0);
+    expect(sumExtraCharges(undefined)).toBe(0);
+  });
+
+  it('counts a charge typed at the counter', () => {
+    expect(sumExtraCharges([paid([{ upgradeSurcharge: 100 }])])).toBe(100);
+  });
+
+  it('counts a standing rule that prices a path ABOVE the plain difference', () => {
+    // The same money, decided once by the organiser instead of per guest. It reached the
+    // gateway fee line by exactly the same route.
+    expect(sumExtraCharges([paid([{ upgradeAdjustment: 150 }])])).toBe(150);
+  });
+
+  it('adds the two when both apply', () => {
+    expect(sumExtraCharges([paid([{ upgradeAdjustment: 150, upgradeSurcharge: 100 }])])).toBe(250);
+  });
+
+  it('ignores a rule that DISCOUNTS, which the receipt reconstructs separately', () => {
+    expect(sumExtraCharges([paid([{ upgradeAdjustment: -200 }])])).toBe(0);
+    expect(sumExtraCharges([paid([{ upgradeAdjustment: -200, upgradeSurcharge: 50 }])])).toBe(50);
+  });
+
+  it('adds up a booking upgraded more than once', () => {
+    expect(sumExtraCharges([
+      paid([{ upgradeSurcharge: 100 }]),
+      paid([{ upgradeSurcharge: 75 }]),
+    ])).toBe(175);
+  });
+
+  it('ignores an order that never completed', () => {
+    // An abandoned checkout took nothing, so it owes nothing to the receipt.
+    expect(sumExtraCharges([
+      { status: 'CREATED', cart: [{ upgradeSurcharge: 500 }] },
+      { status: 'FAILED', cart: [{ upgradeSurcharge: 500 }] },
+      paid([{ upgradeSurcharge: 100 }]),
+    ])).toBe(100);
+  });
+
+  it('survives the shapes a real cart column comes back in', () => {
+    expect(sumExtraCharges([{ status: 'FULFILLED', cart: null }])).toBe(0);
+    expect(sumExtraCharges([{ status: 'FULFILLED' }])).toBe(0);
+    expect(sumExtraCharges([paid([{ upgradeSurcharge: NaN }])])).toBe(0);
+  });
+
+  it('rounds to paise', () => {
+    expect(sumExtraCharges([paid([{ upgradeSurcharge: 0.1 }]), paid([{ upgradeSurcharge: 0.2 }])])).toBe(0.3);
   });
 });
