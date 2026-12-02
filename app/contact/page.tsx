@@ -1,6 +1,6 @@
 "use client";
 import { useState } from 'react';
-import { Mail, MapPin, Phone, Send, Loader2, ShieldCheck, MessageCircle, AlertTriangle } from 'lucide-react';
+import { Mail, MapPin, Phone, Send, Loader2, ShieldCheck, MessageCircle, AlertTriangle, Check } from 'lucide-react';
 import { useAlert } from '@/context/AlertContext';
 import { motion, AnimatePresence } from 'framer-motion';
 import { normalizeWhatsAppNumber } from '@/lib/whatsapp';
@@ -81,6 +81,13 @@ export default function ContactPage() {
     subject: '',
     message: ''
   });
+  // Marketing consent, kept apart from the message fields because it is not message content:
+  // it is a permission, recorded with the ticket so there is a record of who agreed and when.
+  //
+  // Starts FALSE and is never pre-ticked. A box already ticked when the page loads is not
+  // consent to anything, and for marketing WhatsApp and SMS it is the box itself that has to
+  // show somebody chose it. Submitting is deliberately NOT blocked on it for now.
+  const [marketingConsent, setMarketingConsent] = useState(false);
 
   const set = (key: keyof typeof formData) => (
     e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>,
@@ -123,12 +130,13 @@ export default function ContactPage() {
       const res = await fetch('/api/contact', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(formData),
+        body: JSON.stringify({ ...formData, marketingConsent }),
       });
 
       if (res.ok) {
         showAlert("Message sent successfully. We will be in touch!", "success");
         setFormData({ name: '', email: '', phone: '', subject: '', message: '' });
+        setMarketingConsent(false);
       } else {
         throw new Error();
       }
@@ -306,6 +314,45 @@ export default function ContactPage() {
                     onChange={set('message')}
                   />
                 </div>
+
+                {/* Marketing consent. Sits under the message, above the error and the button,
+                    so it is the last thing read before sending. Not required to submit. */}
+                <label
+                  htmlFor="marketingConsent"
+                  className="flex items-start gap-3 cursor-pointer select-none group px-1"
+                >
+                  <input
+                    id="marketingConsent"
+                    name="marketingConsent"
+                    type="checkbox"
+                    checked={marketingConsent}
+                    onChange={(e) => setMarketingConsent(e.target.checked)}
+                    className="peer sr-only"
+                  />
+                  {/* Drawn rather than native: a default checkbox renders as a pale grey
+                      square on this background and all but disappears. mt-[2px] sits it on
+                      the first line of text instead of floating above it. */}
+                  <span
+                    aria-hidden="true"
+                    className="mt-[2px] w-[18px] h-[18px] shrink-0 rounded-[6px] border border-white/25 bg-black/40 flex items-center justify-center transition-all
+                               group-hover:border-white/40
+                               peer-checked:bg-brandRed peer-checked:border-brandRed
+                               peer-focus-visible:ring-2 peer-focus-visible:ring-brandRed/60 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-zinc-950"
+                  >
+                    {/* Driven from state, not peer-checked: the icon is nested inside the
+                        box rather than beside the input, and peer-* only reaches siblings, so
+                        the tick would never have rendered. */}
+                    <Check
+                      size={13}
+                      strokeWidth={3.5}
+                      className={`text-white transition-opacity ${marketingConsent ? 'opacity-100' : 'opacity-0'}`}
+                    />
+                  </span>
+                  <span className="text-[13px] font-bold leading-relaxed text-zinc-400 group-hover:text-zinc-300 transition-colors">
+                    By completing and submitting this form, I agree to receive marketing
+                    WhatsApp/Emails/SMS/RCS.
+                  </span>
+                </label>
 
                 {/* Inline Form Validation Error */}
                 <AnimatePresence>

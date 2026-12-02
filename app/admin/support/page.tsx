@@ -131,6 +131,13 @@ export default function SupportTerminal() {
                         <a href={`tel:${ticket.phone}`} className="text-zinc-300 hover:text-brandRed transition-colors">{ticket.phone}</a>
                       </>
                     )}
+                    {/* Only shown when they actually agreed. Absence of a badge is not a
+                        claim either way for the older tickets, which predate the box. */}
+                    {ticket.marketingConsent && (
+                      <span className="inline-flex items-center gap-1 text-[9px] text-green-400 border border-green-500/30 bg-green-500/10 px-2 py-0.5 rounded-full">
+                        Marketing OK
+                      </span>
+                    )}
                   </div>
                 </div>
 

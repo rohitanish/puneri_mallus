@@ -15,6 +15,13 @@ const SupportTicketSchema = new Schema({
   phone: {
     type: String
   },
+  // Did they tick the marketing box? Defaults to false, which is also the honest answer for
+  // every ticket raised before the box existed: nobody agreed to anything, so nobody is
+  // marketable. Stored alongside createdAt, which doubles as the "when" of the consent.
+  marketingConsent: {
+    type: Boolean,
+    default: false
+  },
   subject: { 
     type: String, 
     required: [true, "Subject is required"] 

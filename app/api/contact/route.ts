@@ -10,7 +10,11 @@ export async function POST(req: Request) {
     await dbConnect();
 
     // 2. Extract Transmission Data
-    const { name, email, phone, subject, message } = await req.json();
+    const { name, email, phone, subject, message, marketingConsent } = await req.json();
+
+    // Only an explicit true counts. Anything else -- missing, "false", null, a string -- is
+    // not somebody agreeing to be marketed to.
+    const consented = marketingConsent === true;
 
     // Normalised server-side with the same helper checkout uses, so what gets stored is a
     // number somebody can actually ring back rather than whatever the browser happened to
@@ -26,6 +30,7 @@ export async function POST(req: Request) {
       phone: phoneToStore,
       subject,
       message,
+      marketingConsent: consented,
       status: 'OPEN' // Default status
     });
 
@@ -43,7 +48,7 @@ export async function POST(req: Request) {
       from: email,
       to: 'punerimallus1@gmail.com',
       subject: `[TICKET #${ticket._id.toString().slice(-6)}] ${subject}`,
-      text: `Name: ${name}\nEmail: ${email}\nPhone: ${phoneToStore || 'not given'}\n\nMessage:\n${message}`,
+      text: `Name: ${name}\nEmail: ${email}\nPhone: ${phoneToStore || 'not given'}\nMarketing consent: ${consented ? 'YES' : 'no'}\n\nMessage:\n${message}`,
       html: `
         <div style="background-color: #050505; color: #ffffff; padding: 40px; font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 600px; margin: auto; border-radius: 20px; border: 1px solid #1a1a1a;">
           
@@ -80,6 +85,14 @@ export async function POST(req: Request) {
             <p style="font-size: 15px; line-height: 1.6; color: #cccccc; margin: 0; white-space: pre-wrap;">
               ${message}
             </p>
+          </div>
+
+          <div style="margin-top: 25px; padding: 14px 16px; border-radius: 12px; border: 1px solid ${consented ? '#1f3d26' : '#1a1a1a'}; background-color: ${consented ? '#0c1a10' : '#0f0f0f'};">
+            <span style="color: ${consented ? '#22c55e' : '#666'}; font-size: 10px; font-weight: 900; text-transform: uppercase; letter-spacing: 1px;">
+              ${consented
+                ? 'Opted in to marketing WhatsApp / Email / SMS / RCS'
+                : 'Did NOT opt in to marketing - do not add to campaigns'}
+            </span>
           </div>
 
           <div style="margin-top: 30px; text-align: center;">
