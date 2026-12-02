@@ -119,10 +119,18 @@ export default function SupportTerminal() {
                   <h3 className="text-3xl font-black uppercase italic tracking-tighter leading-tight group-hover:text-brandRed transition-colors">
                     {ticket.subject}
                   </h3>
-                  <div className="flex items-center gap-3 text-zinc-500 text-[10px] font-black uppercase tracking-widest">
+                  {/* flex-wrap, because a name, an email and a phone number do not fit on one
+                      line on a laptop and the number is the part you reach for first. */}
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-zinc-500 text-[10px] font-black uppercase tracking-widest">
                     <span className="text-white">{ticket.name}</span>
-                    <span className="text-zinc-800">//</span>
-                    <span>{ticket.email}</span>
+                    <span className="text-zinc-800">{'//'}</span>
+                    <span className="break-all">{ticket.email}</span>
+                    {ticket.phone && (
+                      <>
+                        <span className="text-zinc-800">{'//'}</span>
+                        <a href={`tel:${ticket.phone}`} className="text-zinc-300 hover:text-brandRed transition-colors">{ticket.phone}</a>
+                      </>
+                    )}
                   </div>
                 </div>
 

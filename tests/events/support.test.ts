@@ -9,7 +9,10 @@ import { describe, expect, it } from 'vitest';
 import {
   HELP_NOTE,
   PDF_SUPPORT_LINE,
+  SUPPORT_ADDRESS,
+  SUPPORT_ADDRESS_LINES,
   SUPPORT_EMAIL,
+  SUPPORT_MAP_HREF,
   SUPPORT_PHONE,
   SUPPORT_PHONE_E164,
   SUPPORT_TEL_HREF,
@@ -85,5 +88,36 @@ describe('the enquiry card offers upgrades too', () => {
   it('leaves the VIP and bulk wording exactly as it was', () => {
     expect(VIP_ENQUIRY.body).toContain(SUPPORT_PHONE);
     expect(VIP_ENQUIRY.title.toLowerCase()).toContain('vip');
+  });
+});
+
+// ==========================================================================================
+// The registered address. Pinned for the same reason as the number: it is quoted on the
+// contact page and is the sort of thing that gets half-edited.
+describe('the registered address', () => {
+  it('carries the pin code, which is the part a courier actually needs', () => {
+    expect(SUPPORT_ADDRESS).toContain('411019');
+  });
+
+  it('names the city and state', () => {
+    expect(SUPPORT_ADDRESS).toMatch(/Pune/i);
+    expect(SUPPORT_ADDRESS).toMatch(/Maharashtra/i);
+  });
+
+  it('is broken into lines that are each worth printing', () => {
+    // A blank or whitespace-only line renders as a gap on the card.
+    expect(SUPPORT_ADDRESS_LINES.length).toBeGreaterThan(1);
+    for (const line of SUPPORT_ADDRESS_LINES) expect(line.trim()).not.toBe('');
+  });
+
+  it('joins back to exactly what the lines say, in order', () => {
+    expect(SUPPORT_ADDRESS).toBe(SUPPORT_ADDRESS_LINES.join(', '));
+  });
+
+  it('builds a map link that actually encodes the address', () => {
+    // Spaces and commas in a raw query string would truncate the search silently.
+    expect(SUPPORT_MAP_HREF).toContain(encodeURIComponent('411019'));
+    expect(SUPPORT_MAP_HREF).not.toContain(' ');
+    expect(SUPPORT_MAP_HREF.startsWith('https://')).toBe(true);
   });
 });

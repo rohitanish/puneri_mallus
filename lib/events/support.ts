@@ -13,6 +13,26 @@ export const SUPPORT_PHONE = '+91 91759 81863';
 
 export const SUPPORT_EMAIL = 'hello@punerimallus.com';
 
+/**
+ * The registered address, written once.
+ *
+ * Kept here with the phone and the email for the reason this file exists: an address that is
+ * right on the contact page and stale on an invoice is worse than one that is simply missing.
+ * Stored as lines rather than a blob so it can be laid out properly on a card and still joined
+ * back into a single string wherever one line is all there is room for.
+ */
+export const SUPPORT_ADDRESS_LINES = [
+  'RH No A9, Golden Orchid Hsg Society',
+  'Plot No 136, Chikhali Sector No 11',
+  'Moshi High Street Link Rd',
+  'Pune, Maharashtra 411019',
+] as const;
+
+export const SUPPORT_ADDRESS = SUPPORT_ADDRESS_LINES.join(', ');
+
+/** Opens the address in whatever map app the visitor has. */
+export const SUPPORT_MAP_HREF = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(SUPPORT_ADDRESS)}`;
+
 export const SUPPORT_TEL_HREF = `tel:+${SUPPORT_PHONE_E164}`;
 export const SUPPORT_WHATSAPP_HREF = `https://wa.me/${SUPPORT_PHONE_E164}`;
 

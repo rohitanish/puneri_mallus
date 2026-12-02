@@ -10,6 +10,11 @@ const SupportTicketSchema = new Schema({
     type: String, 
     required: [true, "Email is required"] 
   },
+  // Not required, so tickets raised before the form asked for a number still load
+  // and still save. The form itself insists on one.
+  phone: {
+    type: String
+  },
   subject: { 
     type: String, 
     required: [true, "Subject is required"] 

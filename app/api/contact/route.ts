@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import nodemailer from 'nodemailer';
 import { dbConnect } from '@/lib/mongodb';// Your singleton connection helper
 import SupportTicket from '@/models/SupportTicket'; // Your MongoDB model
+import { normalizeWhatsAppNumber } from '@/lib/whatsapp';
 
 export async function POST(req: Request) {
   try {
@@ -9,12 +10,20 @@ export async function POST(req: Request) {
     await dbConnect();
 
     // 2. Extract Transmission Data
-    const { name, email, subject, message } = await req.json();
+    const { name, email, phone, subject, message } = await req.json();
+
+    // Normalised server-side with the same helper checkout uses, so what gets stored is a
+    // number somebody can actually ring back rather than whatever the browser happened to
+    // send. Kept as the raw text when it does not normalise, because a slightly odd number
+    // is still more use to a human than nothing at all.
+    const normalised = normalizeWhatsAppNumber(phone);
+    const phoneToStore = normalised ? `+${normalised}` : (typeof phone === 'string' ? phone.trim() : '');
 
     // 3. Inject into MongoDB as a Support Ticket
     const ticket = await SupportTicket.create({
       name,
       email,
+      phone: phoneToStore,
       subject,
       message,
       status: 'OPEN' // Default status
@@ -34,7 +43,7 @@ export async function POST(req: Request) {
       from: email,
       to: 'punerimallus1@gmail.com',
       subject: `[TICKET #${ticket._id.toString().slice(-6)}] ${subject}`,
-      text: `Name: ${name}\nEmail: ${email}\n\nMessage:\n${message}`,
+      text: `Name: ${name}\nEmail: ${email}\nPhone: ${phoneToStore || 'not given'}\n\nMessage:\n${message}`,
       html: `
         <div style="background-color: #050505; color: #ffffff; padding: 40px; font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 600px; margin: auto; border-radius: 20px; border: 1px solid #1a1a1a;">
           
@@ -53,9 +62,16 @@ export async function POST(req: Request) {
               <span style="font-size: 16px; font-weight: bold;">${name}</span>
             </div>
             
-            <div style="background-color: #0f0f0f; padding: 15px; border-radius: 12px; border: 1px solid #1a1a1a;">
+            <div style="background-color: #0f0f0f; padding: 15px; border-radius: 12px; margin-bottom: 10px; border: 1px solid #1a1a1a;">
               <span style="color: #ff0000; font-size: 10px; font-weight: 900; text-transform: uppercase; display: block; margin-bottom: 5px;">Return Address</span>
               <a href="mailto:${email}" style="color: #ffffff; text-decoration: none; font-size: 16px; font-weight: bold;">${email}</a>
+            </div>
+
+            <div style="background-color: #0f0f0f; padding: 15px; border-radius: 12px; border: 1px solid #1a1a1a;">
+              <span style="color: #ff0000; font-size: 10px; font-weight: 900; text-transform: uppercase; display: block; margin-bottom: 5px;">Phone</span>
+              ${phoneToStore
+                ? `<a href="tel:${phoneToStore}" style="color: #ffffff; text-decoration: none; font-size: 16px; font-weight: bold;">${phoneToStore}</a>`
+                : '<span style="color:#666; font-size:14px;">not given</span>'}
             </div>
           </div>
 
